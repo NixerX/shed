@@ -40,9 +40,9 @@ jobs:
         run: cmake -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
 
       # ASIO SDK (used under Steinberg's GPLv3 option) is fetched at build time and never committed.
-      # Set the repo variable SHED_ASIO=0 to build without it.
+      # Set the repo variable SHED_ASIO=off to build without it.
       - name: Fetch ASIO SDK (Windows)
-        if: runner.os == 'Windows' && vars.SHED_ASIO != '0'
+        if: runner.os == 'Windows' && vars.SHED_ASIO != 'off'
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri https://www.steinberg.net/asiosdk -OutFile asiosdk.zip

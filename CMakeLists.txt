@@ -122,3 +122,22 @@ if(SHED_LIVE_TOOLS)
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags)
 endif()
+
+#==============================================================================
+# ASIO (Windows). JUCE needs Steinberg's ASIO SDK for this, and it isn't in the repo.
+#   cmake -B build -A x64 -DSHED_ASIO=ON -DASIO_SDK_DIR=C:/path/to/asiosdk
+# ASIO_SDK_DIR is the folder that contains common/iasiodrv.h.
+#==============================================================================
+option(SHED_ASIO "Enable ASIO on Windows (needs the Steinberg ASIO SDK)" OFF)
+set(ASIO_SDK_DIR "" CACHE PATH "Path to the Steinberg ASIO SDK")
+
+if(WIN32 AND SHED_ASIO AND SHED_BUILD_GUI)
+    if(NOT EXISTS "${ASIO_SDK_DIR}/common/iasiodrv.h")
+        message(FATAL_ERROR "SHED_ASIO is on but ${ASIO_SDK_DIR}/common/iasiodrv.h wasn't found. Set ASIO_SDK_DIR.")
+    endif()
+    foreach(app Shed ShedLive)
+        target_compile_definitions(${app} PRIVATE JUCE_ASIO=1)
+        target_include_directories(${app} PRIVATE "${ASIO_SDK_DIR}/common")
+    endforeach()
+    message(STATUS "ASIO enabled (SDK: ${ASIO_SDK_DIR})")
+endif()

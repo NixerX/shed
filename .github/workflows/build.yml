@@ -39,9 +39,25 @@ jobs:
         if: runner.os == 'macOS'
         run: cmake -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
 
+      # ASIO SDK (used under Steinberg's GPLv3 option) is fetched at build time and never committed.
+      # Set the repo variable SHED_ASIO=0 to build without it.
+      - name: Fetch ASIO SDK (Windows)
+        if: runner.os == 'Windows' && vars.SHED_ASIO != '0'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://www.steinberg.net/asiosdk -OutFile asiosdk.zip
+          Expand-Archive asiosdk.zip -DestinationPath asio-extract
+          $hdr = Get-ChildItem asio-extract -Recurse -Filter iasiodrv.h | Select-Object -First 1
+          $sdk = $hdr.Directory.Parent.FullName -replace '\\','/'
+          "ASIO_SDK_DIR=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: Configure (Windows, static runtime)
         if: runner.os == 'Windows'
-        run: cmake -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+        shell: pwsh
+        run: |
+          $asio = @()
+          if ($env:ASIO_SDK_DIR) { $asio = @("-DSHED_ASIO=ON", "-DASIO_SDK_DIR=$env:ASIO_SDK_DIR") }
+          cmake -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded @asio
 
       - name: Configure (Linux)
         if: runner.os == 'Linux'

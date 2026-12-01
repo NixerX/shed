@@ -81,3 +81,9 @@ grab them from the run's **Artifacts**. Push a tag like `v0.1.0` and it also att
   `xattr -dr com.apple.quarantine Shed.app`. For MP3 export: `brew install lame`.
 - **Windows**: static runtime, no installer — just run `Shed.exe`. SmartScreen will complain ("More info → Run anyway").
   For MP3 export put `lame.exe` next to it.
+
+## License
+
+Shed and Shed Live are licensed under the **GNU GPL v3** (see `LICENSE`). Windows builds can include
+ASIO support via Steinberg's ASIO SDK, which is used under its GPLv3 license option; the SDK is
+downloaded at build time and is not part of this repository.

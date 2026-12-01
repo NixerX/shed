@@ -10,6 +10,17 @@ set(JUCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/JUCE" CACHE PATH "Path to JUCE")
 add_subdirectory(${JUCE_DIR} ${CMAKE_BINARY_DIR}/JUCE)
 
 option(SHED_JACK "Enable JACK audio on Linux (needs libjack-jackd2-dev)" OFF)
+option(SHED_BUILD_GUI "Build the GUI apps (Shed, Shed Live)" ON)
+option(SHED_LIVE_TOOLS "Build ShedLiveRender, the headless Shed Live test bench" ON)
+
+# Shed Live core (song format, engine, show logic) - shared by Shed Live and its tools,
+# and includable from Shed for exporting songs.
+set(SHEDLIVE_CORE
+    Live/Core/SongFormat.cpp
+    Live/Core/LiveEngine.cpp
+    Live/Core/ShowController.cpp)
+
+if(SHED_BUILD_GUI)
 
 juce_add_gui_app(Shed
     PRODUCT_NAME "Shed"
@@ -54,3 +65,60 @@ target_link_libraries(Shed PRIVATE
     juce::juce_recommended_config_flags
     juce::juce_recommended_lto_flags
     juce::juce_recommended_warning_flags)
+endif() # SHED_BUILD_GUI
+
+#==============================================================================
+# Shed Live - multitrack backing-track player (Cymatic LP-16 style)
+#==============================================================================
+if(SHED_BUILD_GUI)
+    juce_add_gui_app(ShedLive
+        PRODUCT_NAME "Shed Live"
+        COMPANY_NAME "JCS"
+        BUNDLE_ID com.jcs.shedlive)
+
+    juce_generate_juce_header(ShedLive)
+
+    target_sources(ShedLive PRIVATE
+        ${SHEDLIVE_CORE}
+        Live/App/Main.cpp
+        Live/App/LiveComponent.cpp)
+
+    target_include_directories(ShedLive PRIVATE Live/Core)
+
+    target_compile_definitions(ShedLive PRIVATE
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:ShedLive,JUCE_PRODUCT_NAME>"
+        JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:ShedLive,JUCE_VERSION>"
+        JUCE_USE_FLAC=1
+        JUCE_USE_OGGVORBIS=1
+        JUCE_DISPLAY_SPLASH_SCREEN=0)
+
+    if(SHED_JACK)
+        target_compile_definitions(ShedLive PRIVATE JUCE_JACK=1)
+    endif()
+
+    target_link_libraries(ShedLive PRIVATE
+        juce::juce_audio_utils
+        juce::juce_audio_devices
+        juce::juce_audio_formats
+        juce::juce_gui_extra
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_lto_flags
+        juce::juce_recommended_warning_flags)
+endif()
+
+if(SHED_LIVE_TOOLS)
+    juce_add_console_app(ShedLiveRender PRODUCT_NAME "ShedLiveRender")
+    target_sources(ShedLiveRender PRIVATE ${SHEDLIVE_CORE} Live/Tools/RenderTool.cpp)
+    target_include_directories(ShedLiveRender PRIVATE Live/Core)
+    target_compile_definitions(ShedLiveRender PRIVATE
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_USE_FLAC=1
+        JUCE_USE_OGGVORBIS=1)
+    target_link_libraries(ShedLiveRender PRIVATE
+        juce::juce_audio_formats
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags)
+endif()

@@ -1,4 +1,4 @@
-name: Build Shed
+name: Build Shed + Shed Live
 
 on:
   push:
@@ -50,21 +50,41 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
+      - name: Shed Live engine smoke test
+        if: runner.os == 'Linux'
+        run: |
+          TOOL=build/ShedLiveRender_artefacts/Release/ShedLiveRender
+          $TOOL demo demo-show
+          $TOOL render "demo-show/Demo Set.json" smoke.wav --seconds 50 --continue-at 30 | tee smoke.log
+          grep -q "VAMP | #1 Song A" smoke.log
+          grep -q "PLAYING | #3 Song B" smoke.log
+          grep -q "PLAYING | #4 Song A" smoke.log
+          grep -q "bed: Drone" smoke.log
+          grep -q "Program change 6 Channel 1" smoke.log
+          ! grep -q PROBLEM smoke.log
+
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
           APP=build/Shed_artefacts/Release/Shed.app
           codesign --force --deep -s - "$APP"
           ditto -c -k --keepParent "$APP" Shed-macOS.zip
+          LIVE="build/ShedLive_artefacts/Release/Shed Live.app"
+          codesign --force --deep -s - "$LIVE"
+          ditto -c -k --keepParent "$LIVE" ShedLive-macOS.zip
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path build/Shed_artefacts/Release/Shed.exe, README.md -DestinationPath Shed-Windows.zip
+        run: |
+          Compress-Archive -Path build/Shed_artefacts/Release/Shed.exe, README.md -DestinationPath Shed-Windows.zip
+          Compress-Archive -Path "build/ShedLive_artefacts/Release/Shed Live.exe", Live/README.md -DestinationPath ShedLive-Windows.zip
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
-        run: tar -czf Shed-Linux-x86_64.tar.gz -C build/Shed_artefacts/Release Shed
+        run: |
+          tar -czf Shed-Linux-x86_64.tar.gz -C build/Shed_artefacts/Release Shed
+          tar -czf ShedLive-Linux-x86_64.tar.gz -C build/ShedLive_artefacts/Release "Shed Live"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -72,6 +92,8 @@ jobs:
           path: |
             Shed-*.zip
             Shed-*.tar.gz
+            ShedLive-*.zip
+            ShedLive-*.tar.gz
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

@@ -1,0 +1,53 @@
+// Shed Live — a multitrack backing-track player in the spirit of the Cymatic LP-16.
+#include "LiveComponent.h"
+
+class ShedLiveApplication : public juce::JUCEApplication
+{
+public:
+    const juce::String getApplicationName() override    { return "Shed Live"; }
+    const juce::String getApplicationVersion() override { return "0.1.0"; }
+    bool moreThanOneInstanceAllowed() override          { return false; }
+
+    void initialise (const juce::String& commandLine) override
+    {
+        window = std::make_unique<MainWindow>();
+
+        // shedlive [--fullscreen] [path/to/set.json]
+        auto args = juce::StringArray::fromTokens (commandLine, true);
+        for (auto a : args)
+        {
+            a = a.unquoted();
+            if (a == "--fullscreen")
+                juce::Desktop::getInstance().setKioskModeComponent (window.get(), false);
+            else if (a.endsWithIgnoreCase (".json") && juce::File::isAbsolutePath (a) && juce::File (a).existsAsFile())
+                window->live->openSet (juce::File (a));
+        }
+    }
+
+    void shutdown() override { window.reset(); }
+    void systemRequestedQuit() override { quit(); }
+
+private:
+    struct MainWindow : public juce::DocumentWindow
+    {
+        MainWindow()
+            : juce::DocumentWindow ("Shed Live", juce::Colour (0xff121214), juce::DocumentWindow::allButtons)
+        {
+            setUsingNativeTitleBar (true);
+            live = new LiveComponent();
+            setContentOwned (live, true);
+            setResizable (true, true);
+            setResizeLimits (760, 460, 10000, 10000);
+            centreWithSize (getWidth(), getHeight());
+            setVisible (true);
+            live->grabKeyboardFocus();
+        }
+        void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
+
+        LiveComponent* live = nullptr;
+    };
+
+    std::unique_ptr<MainWindow> window;
+};
+
+START_JUCE_APPLICATION (ShedLiveApplication)

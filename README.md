@@ -3,6 +3,9 @@
 Audio + MIDI tracks, VST3/LV2/AU hosting, a piano roll, recording, and WAV/MP3 mix + stem export.
 ~2,500 lines of C++. No undo, no automation, no mercy.
 
+**Also in here: [Shed Live](Live/README.md)**, a backing-track player for gigs (stems, click, MIDI, setlists,
+drummer foot control). It builds from the same CMake project as the `ShedLive` target.
+
 ## Build
 
 Needs CMake ≥ 3.22, a C++17 compiler, and JUCE 8 dropped into this folder:

@@ -124,6 +124,35 @@ BarBeat TempoMap::barBeatAt (double seconds) const
     return b;
 }
 
+double TempoMap::quarterBpmAt (double seconds) const
+{
+    auto& s = segAt (seconds);
+    return s.bpm * pulseQuarters (s.pulse);
+}
+
+void TempoMap::forEachClockTick (juce::int64 s0, juce::int64 s1, double sr, const std::function<void (juce::int64)>& fn) const
+{
+    if (s1 <= s0 || sr <= 0) return;
+    for (size_t i = 0; i < segs.size(); ++i)
+    {
+        auto& g = segs[i];
+        const juce::int64 segStart = i == 0 ? std::numeric_limits<juce::int64>::min()
+                                            : (juce::int64) std::llround (g.startSec * sr);
+        const juce::int64 segEnd = i + 1 < segs.size() ? (juce::int64) std::llround (segs[i + 1].startSec * sr)
+                                                       : std::numeric_limits<juce::int64>::max();
+        const auto lo = juce::jmax (s0, segStart), hi = juce::jmin (s1, segEnd);
+        if (lo >= hi) continue;
+        const double tick = (g.pulseSec / pulseQuarters (g.pulse)) / 24.0;
+        const auto kLo = (juce::int64) std::floor (((double) lo / sr - g.startSec) / tick) - 1;
+        const auto kHi = (juce::int64) std::ceil  (((double) hi / sr - g.startSec) / tick) + 1;
+        for (auto k = kLo; k <= kHi; ++k)
+        {
+            const auto pos = (juce::int64) std::llround ((g.startSec + (double) k * tick) * sr);
+            if (pos >= lo && pos < hi) fn (pos);
+        }
+    }
+}
+
 void TempoMap::forEachClick (juce::int64 s0, juce::int64 s1, double sr, int subdiv, const ClickFn& fn) const
 {
     if (s1 <= s0 || sr <= 0)
@@ -327,7 +356,10 @@ bool SongDef::load (const juce::File& where, juce::String& error)
         tempo.push_back (s);
     }
 
-    countInBars = juce::jlimit (0, 8, (int) get (root, "countInBars", 1));
+    countInBars = juce::jlimit (-1, 8, (int) get (root, "countInBars", -1));
+    midiClockOff = get (root, "midiClock", "default").toString() == "off";
+    warnSec = (double) get (root, "warnSec", -1.0);
+    alertSec = (double) get (root, "alertSec", -1.0);
 
     if (auto* arr = get (root, "markers").getArray())
         for (auto& m : *arr)
@@ -350,6 +382,7 @@ bool SongDef::load (const juce::File& where, juce::String& error)
             d.outs = outsFromVar (get (s, "out"));
             d.gainDb = (float) (double) get (s, "gainDb", 0.0);
             d.mute = (bool) get (s, "mute", false);
+            d.pad = (bool) get (s, "pad", false);
             if (d.file.isNotEmpty())
                 stems.push_back (d);
         }
@@ -420,7 +453,10 @@ juce::var SongDef::toVar() const
         t.add (juce::var (o));
     }
     root->setProperty ("tempo", t);
-    root->setProperty ("countInBars", countInBars);
+    if (countInBars >= 0) root->setProperty ("countInBars", countInBars);
+    if (midiClockOff) root->setProperty ("midiClock", "off");
+    if (warnSec >= 0) root->setProperty ("warnSec", warnSec);
+    if (alertSec >= 0) root->setProperty ("alertSec", alertSec);
 
     juce::Array<juce::var> m;
     for (auto& d : markers)
@@ -443,6 +479,7 @@ juce::var SongDef::toVar() const
         o->setProperty ("out", outsToVar (d.outs));
         if (d.gainDb != 0.0f) o->setProperty ("gainDb", d.gainDb);
         if (d.mute) o->setProperty ("mute", true);
+        if (d.pad) o->setProperty ("pad", true);
         st.add (juce::var (o));
     }
     root->setProperty ("stems", st);
@@ -676,6 +713,7 @@ bool SetDef::load (const juce::File& f, juce::String& error)
                     it.end = endModeFromString (e.toString());
                 }
                 it.gapSeconds = (double) get (v, "gapSeconds", -1.0);
+                it.countInBars = (int) get (v, "countInBars", -1);
 
                 SongDef sd; juce::String err;
                 it.displayName = sd.load (resolve (it), err) ? sd.name
@@ -710,6 +748,7 @@ bool SetDef::save (juce::String& error) const
             o->setProperty ("song", it.path);
             if (it.overrideEnd) o->setProperty ("end", endModeToString (it.end));
             if (it.gapSeconds >= 0) o->setProperty ("gapSeconds", it.gapSeconds);
+            if (it.countInBars >= 0) o->setProperty ("countInBars", it.countInBars);
         }
         arr.add (juce::var (o));
     }

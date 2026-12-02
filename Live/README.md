@@ -1,4 +1,6 @@
-# Shed Live v0.2
+# Shed Live v0.3
+
+**New here? Read the user manual: [docs/ShedLiveManual.md](../docs/ShedLiveManual.md)** (also under Help in the app).
 
 A backing-track player for live shows, a modern take on the Cymatic LP-16. It lives in
 the Shed repo and builds alongside it. No timeline editing, no plugins: it plays stems to

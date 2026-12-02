@@ -50,6 +50,10 @@ public:
     BarBeat barBeatAt (double seconds) const;
     double bpmAt (double seconds) const { return barBeatAt (seconds).bpm; }
 
+    // Calls fn for every MIDI clock tick (24 per quarter note) in [s0, s1).
+    void forEachClockTick (juce::int64 s0, juce::int64 s1, double sampleRate, const std::function<void (juce::int64)>& fn) const;
+    double quarterBpmAt (double seconds) const;
+
     // Calls fn for every click whose sample position is in [s0, s1). subdiv = clicks per
     // pulse (0 = auto: one per denominator note). Integer sample maths, so consecutive
     // blocks never double up or drop a click. Each bar restarts the pattern (odd meters work).
@@ -84,6 +88,9 @@ struct StemDef
     Outs outs;              // mono stem: 1 out (2 = duplicate), stereo: 2 outs (1 = that + next)
     float gainDb = 0.0f;
     bool mute = false;
+    bool pad = false;       // -12 dB, like a console pad
+    static constexpr float padDb = -12.0f;
+    float totalGainDb() const { return gainDb + (pad ? padDb : 0.0f); }
 };
 
 struct MarkerDef
@@ -113,7 +120,9 @@ struct SongDef
     juce::File jsonFile;    // <Name>.json in that folder (v0.1 used song.json)
     juce::String name;
     std::vector<TempoSegment> tempo { TempoSegment {} };
-    int countInBars = 1;
+    int countInBars = -1;   // -1 = the default from Settings
+    bool midiClockOff = false;  // no MIDI clock during this song (free-running delays etc.)
+    double warnSec = -1, alertSec = -1; // countdown ring colours, -1 = Settings default
     std::vector<MarkerDef> markers;
     std::vector<StemDef> stems;
     ClickDef click;
@@ -156,6 +165,7 @@ struct SetItem
     bool overrideEnd = false;
     EndMode end = EndMode::Stop;
     double gapSeconds = -1.0;   // < 0 = song default
+    int countInBars = -1;       // < 0 = song / Settings default
 
     // interlude
     Outs outs { 0, 1 };

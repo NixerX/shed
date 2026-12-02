@@ -24,6 +24,9 @@ struct LoadDefaults
 {
     Outs clickOuts;   // where the click goes if the song doesn't say
     Outs cueOuts;     // where cues go if the song doesn't say (empty = with the click)
+    int countInBars = 1;
+    bool ramPreload = true;  // load whole stems into memory: instant starts, gapless jumps, no disk hiccups
+    double warnSec = 30.0, alertSec = 10.0;
 };
 
 // Reads [start, start+length) device-rate samples of a file into RAM, resampled to deviceRate.
@@ -53,7 +56,8 @@ public:
     {
         juce::String name;
         juce::File file;
-        std::unique_ptr<juce::AudioSource> top;   // owns the whole chain
+        std::unique_ptr<juce::AudioSource> top;   // owns the whole chain (streaming mode)
+        juce::AudioBuffer<float> ram;             // whole stem at device rate (RAM mode)
         juce::BufferingAudioSource* buffering = nullptr;
         double ratio = 1.0;                       // file rate / device rate
         int numChannels = 1;
@@ -129,6 +133,9 @@ public:
     void requestPlay()            { playRequest = true; }
     void requestStop()            { stopRequest = true; }
     void requestContinue()        { continueRequest = true; }
+    void requestJump (juce::int64 targetSample) { jumpRequest = targetSample; } // happens on the next bar line
+    juce::int64 getPendingJump() const { return pendingJumpAtomic.load(); }
+    void setMidiClockMode (int m) { clockMode = m; }   // 0 off, 1 while playing, 2 always
     void cancelContinue()         { continueRequest = false; }
     void fadeOutBed (double secs) { bedFadeRequest = secs; }
 
@@ -150,6 +157,8 @@ private:
                      juce::int64 pos, const SongInstance::Region* region);
     void renderBed (float* const* outs, int numOuts, int numSamples);
     void addAllNotesOff (const SongInstance&, int offset);
+    bool clockOn (const SongInstance& s) const { return clockMode.load() >= 1 && ! s.def.midiClockOff; }
+    void doJump (SongInstance&, juce::int64 target);
     size_t midiIndexAt (const SongInstance&, juce::int64 pos) const;
 
     double sampleRate = 48000.0;
@@ -183,6 +192,10 @@ private:
     bool bedFinished = false;
 
     std::atomic<bool> playRequest { false }, stopRequest { false }, continueRequest { false };
+    std::atomic<juce::int64> jumpRequest { -1 }, pendingJumpAtomic { -1 };
+    juce::int64 jumpAt = -1, jumpTarget = -1;
+    std::atomic<int> clockMode { 0 };
+    double idleClockNext = 0.0;
     std::atomic<double> bedFadeRequest { -1.0 };
     std::atomic<bool> playingFlag { false }, loopingAtomic { false }, bedPlayingAtomic { false };
     std::atomic<juce::int64> positionAtomic { 0 }, samplesProcessed { 0 };

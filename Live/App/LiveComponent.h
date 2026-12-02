@@ -13,6 +13,8 @@ public:
     AppMidiSink();
     void setMainOutput (const juce::String& deviceName);          // "" = none
     void setDefaultRoutes (const std::array<juce::String, 16>&);
+    void setClockOutput (const juce::String& deviceName);            // "" = main out
+    juce::String getClockOutput() const { return clockName; }
     void ensureOpen (const juce::StringArray& deviceNames);       // message thread
     juce::String getMainOutput() const { return mainName; }
     const std::array<juce::String, 16>& getDefaultRoutes() const { return defaultRoutes; }
@@ -25,14 +27,14 @@ private:
 
     juce::SpinLock lock;
     std::map<juce::String, std::unique_ptr<juce::MidiOutput>> outputs;  // by device name
-    juce::String mainName;
+    juce::String mainName, clockName;
     std::array<juce::String, 16> defaultRoutes;
     std::atomic<double> latencyMs { 0.0 };
     std::array<juce::MidiBuffer, 8> scratch;
 };
 
 //==============================================================================
-enum class Action { Play, Stop, PlayStop, Next, Previous, Continue, Count };
+enum class Action { Play, Stop, PlayStop, Next, Previous, Continue, NextSection, PrevSection, Count };
 juce::String actionName (Action);
 
 struct MidiBinding
@@ -84,6 +86,8 @@ public:
     juce::File getLibraryDir() const;
     void setLibraryDir (const juce::File&);
     static juce::StringArray midiOutputNames();
+    shedlive::LoadDefaults readDefaults();
+    bool isLocked() const { return locked; }
 
     // drag and drop
     bool isInterestedInDragSource (const SourceDetails&) override;
@@ -130,6 +134,8 @@ private:
     void removeItem();
     void showSettings();
     void toggleFullScreen();
+    void setLocked (bool);
+    void showManual();
     void addSongFolderToSet (const juce::File& folder, int index);
     void addInterludeToSet (const juce::File& audio, int index);
     void importSong (const juce::File& folderOrFile, const juce::Array<juce::File>& extraFiles, int insertAt);
@@ -151,7 +157,8 @@ private:
     int learning = -1;
 
     juce::TextButton openSetBtn { "Open Set" }, newSetBtn { "New Set" }, importBtn { "Import Song" },
-                     saveSetBtn { "Save Set" }, settingsBtn { "Settings" };
+                     saveSetBtn { "Save Set" }, settingsBtn { "Settings" }, lockBtn { "Lock" }, helpBtn { "Help" };
+    bool locked = false;
     juce::Label deviceLabel;
 
     juce::ListBox setList { "Set", this };

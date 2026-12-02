@@ -81,6 +81,9 @@ jobs:
           grep -q "Channel 2  -> Lights" smoke.log
           $TOOL analyse "demo-show/songs/Song A/01_Beats.wav" | tee analyse.log
           grep -q "bpm=120.00 bar1=0.0000" analyse.log
+          $TOOL render "demo-show/songs/Song A" jump.wav --seconds 14 --jump-at 5:2 --clock 1 | tee jump.log
+          grep -q "5.0027  PLAYING | #1 Song A | Outro" jump.log
+          grep -q "MIDI clock ticks sent: 696" jump.log
 
       # Plain files with plain names: ShedLive.exe, ShedLive-linux, ShedLive-macOS.zip (Mac apps have to be zipped).
       - name: Package (macOS)

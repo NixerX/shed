@@ -40,6 +40,7 @@ private:
     void nudge (double seconds);
     double pulseSeconds() const;
     double barSeconds() const;
+    double beatsPerBar() const;
     juce::Array<juce::File> analysisFiles() const;
     void layoutContent();
     void setStatus (const juce::String&, bool warn = false);

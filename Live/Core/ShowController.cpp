@@ -120,6 +120,8 @@ std::shared_ptr<SongInstance> ShowController::loadSong (int i)
         problems.add (err);
         return {};
     }
+    if (set.items[(size_t) i].countInBars >= 0)   // this set's override
+        d.countInBars = set.items[(size_t) i].countInBars;
     return SongInstance::load (d, formats, engine.getReaderThread(), engine.getSampleRate(),
                                engine.getBlockSize(), problems, defaults);
 }
@@ -235,6 +237,35 @@ void ShowController::select (int i)
     changed();
 }
 
+int ShowController::currentSectionIndex() const
+{
+    if (current == nullptr) return -1;
+    const auto p = engine.getPosition();
+    int idx = -1;
+    for (size_t i = 0; i < current->def.markers.size(); ++i)
+        if ((juce::int64) std::llround (current->tempo.secondsForBar (current->def.markers[i].bar) * current->sampleRate) <= p)
+            idx = (int) i;
+    return idx;
+}
+
+void ShowController::jumpToSection (int i)
+{
+    if (! engine.isPlaying() || current == nullptr || i < 0 || i >= (int) current->def.markers.size())
+        return;
+    engine.requestJump ((juce::int64) std::llround (current->tempo.secondsForBar (current->def.markers[(size_t) i].bar)
+                                                    * current->sampleRate));
+}
+
+void ShowController::nextSection()
+{
+    jumpToSection (currentSectionIndex() + 1);
+}
+
+void ShowController::previousSection()
+{
+    jumpToSection (juce::jmax (0, currentSectionIndex() - 1));
+}
+
 void ShowController::continueVamp()
 {
     if (engine.isPlaying())
@@ -347,6 +378,23 @@ ShowController::Status ShowController::getStatus() const
         s.lengthSec = (double) current->length / sr;
         s.barBeat = current->tempo.barBeatAt (s.positionSec);
         s.section = current->sectionAt (pos);
+
+        for (auto& m : current->def.markers)
+            s.sections.add (m.name.isNotEmpty() ? m.name : "Bar " + juce::String (m.bar));
+        s.sectionIndex = currentSectionIndex();
+        const auto pj = engine.getPendingJump();
+        if (pj >= 0)
+            for (size_t i = 0; i < current->def.markers.size(); ++i)
+                if ((juce::int64) std::llround (current->tempo.secondsForBar (current->def.markers[i].bar) * sr) == pj)
+                    s.pendingJumpIndex = (int) i;
+
+        double target = s.lengthSec;
+        if (s.endMode == EndMode::Vamp && ! current->def.markers.empty())
+            target = current->tempo.secondsForBar (current->def.markers.back().bar);
+        s.ringTotalSec = target;
+        s.ringRemainingSec = juce::jmax (0.0, target - juce::jmax (0.0, s.positionSec));
+        s.warnSec = current->def.warnSec >= 0 ? current->def.warnSec : defaults.warnSec;
+        s.alertSec = current->def.alertSec >= 0 ? current->def.alertSec : defaults.alertSec;
     }
 
     if (engine.isPlaying())

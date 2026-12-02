@@ -265,7 +265,7 @@ double findBarOne (const std::vector<float>& env, const Mix& mix, double beatSec
 } // namespace
 
 Analysis analyseAudio (juce::AudioFormatManager& fm, const juce::Array<juce::File>& files,
-                       double knownBpm, double maxSeconds)
+                       double knownBpm, double maxSeconds, double beatsPerBar)
 {
     Analysis a;
     Mix mix;
@@ -300,6 +300,27 @@ Analysis analyseAudio (juce::AudioFormatManager& fm, const juce::Array<juce::Fil
     auto head = env;
     head.resize (juce::jmin (head.size(), (size_t) (25.0 / hopSec)));
     a.startOffsetSec = findBarOne (head, mix, 60.0 / a.bpm);
+
+    // Intro-safe: the beat-finder lands where the groove starts. If there's real audio before
+    // that (a pad intro, an unaccompanied riff), walk bar 1 back by whole bars so nothing gets cut.
+    {
+        const auto& x = mix.raw;
+        float peak = 0;
+        for (auto v : x) peak = juce::jmax (peak, std::abs (v));
+        size_t first = 0;
+        while (first < x.size() && std::abs (x[first]) < peak * 0.02f) ++first;
+        const double firstAudio = (double) first / mix.sampleRate;
+        const double beatSec = 60.0 / a.bpm, barSec = beatSec * juce::jmax (1.0, beatsPerBar);
+        if (first < x.size() && firstAudio < a.startOffsetSec - beatSec * 0.5)
+        {
+            const int n = (int) std::floor ((a.startOffsetSec - firstAudio + beatSec * 0.25) / barSec);
+            if (n > 0)
+            {
+                a.startOffsetSec -= n * barSec;
+                a.barsMovedBack = n;
+            }
+        }
+    }
     a.ok = true;
     return a;
 }

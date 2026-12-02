@@ -86,6 +86,8 @@ if(SHED_BUILD_GUI)
 
     juce_generate_juce_header(ShedLive)
 
+    juce_add_binary_data(ShedLiveDocs SOURCES docs/ShedLiveManual.md)
+
     target_sources(ShedLive PRIVATE
         ${SHEDLIVE_CORE}
         Live/App/Main.cpp
@@ -108,6 +110,7 @@ if(SHED_BUILD_GUI)
     endif()
 
     target_link_libraries(ShedLive PRIVATE
+        ShedLiveDocs
         juce::juce_audio_utils
         juce::juce_audio_devices
         juce::juce_audio_formats

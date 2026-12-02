@@ -63,7 +63,8 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
     s->def = def;
     s->sampleRate = sr;
     s->tempo.set (def.tempo);
-    s->countInSamples = (juce::int64) std::llround (-s->tempo.secondsForBar (1.0 - def.countInBars) * sr);
+    const int countIn = def.countInBars >= 0 ? def.countInBars : juce::jlimit (0, 8, defaults.countInBars);
+    s->countInSamples = (juce::int64) std::llround (-s->tempo.secondsForBar (1.0 - countIn) * sr);
 
     const auto prefix = def.name + ": ";
     s->startOffset = (juce::int64) std::llround (def.startOffsetSec * sr);
@@ -89,6 +90,30 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
             problems.add (prefix + "missing " + d.file);
             continue;
         }
+        if (defaults.ramPreload)
+        {
+            auto st = std::make_unique<Stem>();
+            st->name = d.name;
+            st->file = f;
+            juce::String err;
+            if (! readFileRegion (fm, f, 0, -1, sr, st->ram, err))
+            {
+                problems.add (prefix + err);
+                continue;
+            }
+            st->numChannels = juce::jlimit (1, 2, st->ram.getNumChannels());
+            longest = juce::jmax (longest, (juce::int64) st->ram.getNumSamples() - s->startOffset);
+            st->outs = d.outs;
+            if (st->numChannels == 2 && st->outs.size() == 1)
+                st->outs.push_back (st->outs[0] + 1);
+            if (st->outs.empty())
+                problems.add (prefix + d.name + " has no output, it won't be heard");
+            st->gain = juce::Decibels::decibelsToGain (d.totalGainDb());
+            st->mute = d.mute;
+            s->stems.push_back (std::move (st));
+            continue;
+        }
+
         auto* reader = fm.createReaderFor (f);
         if (reader == nullptr)
         {
@@ -121,7 +146,7 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
         if (st->outs.empty())
             problems.add (prefix + d.name + " has no output, it won't be heard");
 
-        st->gain = juce::Decibels::decibelsToGain (d.gainDb);
+        st->gain = juce::Decibels::decibelsToGain (d.totalGainDb());
         st->mute = d.mute;
         const auto firstFileSample = s->startOffset > 0 ? (juce::int64) std::llround ((double) s->startOffset * st->ratio) : 0;
         st->buffering->setNextReadPosition (firstFileSample);
@@ -191,6 +216,11 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
         for (auto& st : s->stems)
         {
             juce::AudioBuffer<float> b;
+            if (st->ram.getNumSamples() > 0)   // RAM mode: loops read straight from the stem
+            {
+                r.ram.push_back (std::move (b));
+                continue;
+            }
             juce::String err;
             if (! readFileRegion (fm, st->file, r.start + s->startOffset, r.end - r.start, sr, b, err))
             {
@@ -346,6 +376,10 @@ void LiveEngine::start (SongInstance& s, bool countIn, int offset)
     continueRequest = false;
     click.remaining = 0;
     state = State::Playing;
+    jumpAt = jumpTarget = -1;
+    jumpRequest = -1;
+    if (clockOn (s))
+        midiOut.addEvent (juce::MidiMessage::midiStart(), offset);
 
     // anything at the very top of the MIDI file (Kemper preset, light scene) goes out right away,
     // before the count-in, so gear has time to switch.
@@ -372,6 +406,20 @@ void LiveEngine::process (float* const* outputs, int numOutputs, int numSamples)
 
             const bool stopNow = stopRequest.exchange (false) && state == State::Playing;
 
+            if (auto t = jumpRequest.exchange (-1); t >= 0 && state == State::Playing && current != nullptr)
+            {
+                // quantized: land on the next bar line
+                jumpTarget = juce::jlimit ((juce::int64) 0, juce::jmax ((juce::int64) 0, current->length - 1), t);
+                if (pos < 0)
+                    jumpAt = 0;
+                else
+                {
+                    const auto bb = current->tempo.barBeatAt ((double) pos / sampleRate);
+                    jumpAt = (juce::int64) std::llround (current->tempo.secondsForBar (bb.bar + 1) * sampleRate);
+                    if (jumpAt <= pos) jumpAt = pos;
+                }
+            }
+
             if (state == State::Playing)
                 renderSong (outputs, numOutputs, numSamples);
 
@@ -383,12 +431,33 @@ void LiveEngine::process (float* const* outputs, int numOutputs, int numSamples)
                         for (int i = 0; i < numSamples; ++i)
                             o[i] *= 1.0f - (float) i / (float) numSamples;
                 state = State::Idle;
+                jumpAt = jumpTarget = -1;
                 if (current != nullptr)
+                {
                     addAllNotesOff (*current, numSamples - 1);
+                    if (clockOn (*current))
+                        midiOut.addEvent (juce::MidiMessage::midiStop(), numSamples - 1);
+                }
                 ++stoppedCount;
             }
 
             renderBed (outputs, numOutputs, numSamples);
+
+            // "always" MIDI clock keeps ticking between songs at the cued song's tempo
+            if (state == State::Idle && clockMode.load() == 2)
+            {
+                const double bpm = current != nullptr ? current->tempo.quarterBpmAt (0.0) : 120.0;
+                const double tickLen = sampleRate * 60.0 / (bpm * 24.0);
+                while (idleClockNext < numSamples)
+                {
+                    midiOut.addEvent (juce::MidiMessage::midiClock(), (int) idleClockNext);
+                    idleClockNext += tickLen;
+                }
+                idleClockNext -= numSamples;
+            }
+            else
+                idleClockNext = 0.0;
+            pendingJumpAtomic = state == State::Playing && jumpAt >= 0 ? jumpTarget : (juce::int64) -1;
 
             positionAtomic = pos;
             playingFlag = state == State::Playing;
@@ -419,12 +488,21 @@ void LiveEngine::renderSong (float* const* outs, int numOuts, int n)
             if (r != nullptr) chunk = juce::jmin (chunk, r->end - pos);
             chunk = juce::jmin (chunk, s.length - pos);
         }
+        if (jumpAt >= 0 && jumpAt > pos)
+            chunk = juce::jmin (chunk, jumpAt - pos);
 
         if (chunk > 0)
         {
             renderSpan (s, outs, numOuts, off, (int) chunk, pos, (looping && r != nullptr) ? r : nullptr);
             pos += chunk;
             off += (int) chunk;
+        }
+
+        if (jumpAt >= 0 && pos >= jumpAt)
+        {
+            doJump (s, jumpTarget);
+            jumpAt = jumpTarget = -1;
+            continue;
         }
 
         if (r != nullptr && pos >= r->end)
@@ -443,6 +521,8 @@ void LiveEngine::renderSong (float* const* outs, int numOuts, int n)
         if (pos >= 0 && pos >= s.length)
         {
             addAllNotesOff (s, juce::jmin (off, n - 1));
+            if (clockOn (s) && ! (segueArmed && next != nullptr))
+                midiOut.addEvent (juce::MidiMessage::midiStop(), juce::jmin (off, n - 1));
             if (segueArmed && next != nullptr)
             {
                 current = next;
@@ -463,6 +543,18 @@ void LiveEngine::renderSong (float* const* outs, int numOuts, int n)
     }
 }
 
+void LiveEngine::doJump (SongInstance& s, juce::int64 target)
+{
+    pos = target;
+    looping = false;
+    continueRequest = false;
+    click.remaining = 0;
+    midiCursor = midiIndexAt (s, target);
+    for (auto& st : s.stems)
+        if (st->ram.getNumSamples() == 0 && st->buffering != nullptr)
+            st->buffering->setNextReadPosition ((juce::int64) std::llround ((double) juce::jmax ((juce::int64) 0, target + s.startOffset) * st->ratio));
+}
+
 void LiveEngine::renderSpan (SongInstance& s, float* const* outs, int numOuts, int offset, int len,
                              juce::int64 p, const SongInstance::Region* ram)
 {
@@ -480,7 +572,17 @@ void LiveEngine::renderSpan (SongInstance& s, float* const* outs, int numOuts, i
             auto& st = *s.stems[i];
             scratch.clear();
 
-            if (ram != nullptr)
+            if (st.ram.getNumSamples() > 0)
+            {
+                // RAM mode: copy straight from the stem (bar 1 may sit anywhere in the file)
+                const auto filePos = p + s.startOffset;
+                const auto a = juce::jmax ((juce::int64) 0, filePos);
+                const auto b = juce::jmin ((juce::int64) st.ram.getNumSamples(), filePos + len);
+                if (a < b)
+                    for (int c = 0; c < juce::jmin (2, st.ram.getNumChannels()); ++c)
+                        scratch.copyFrom (c, (int) (a - filePos), st.ram, c, (int) a, (int) (b - a));
+            }
+            else if (ram != nullptr)
             {
                 auto& b = ram->ram[i];
                 const int o = (int) (p - ram->start);
@@ -578,6 +680,13 @@ void LiveEngine::renderSpan (SongInstance& s, float* const* outs, int numOuts, i
                    offset + (int) (a - p), (int) (b - a));
         }
     }
+
+    // ---- MIDI clock (follows the tempo map, count-in included) ----
+    if (clockOn (s))
+        s.tempo.forEachClockTick (p, p + len, sampleRate, [&] (juce::int64 at)
+        {
+            midiOut.addEvent (juce::MidiMessage::midiClock(), offset + (int) (at - p));
+        });
 
     // ---- MIDI ----
     while (midiCursor < s.midi.size() && s.midi[midiCursor].pos < p + len)

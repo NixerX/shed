@@ -29,6 +29,9 @@ public:
     void next();
     void previous();
     void continueVamp();
+    void jumpToSection (int markerIndex);   // quantized to the next bar line
+    void nextSection();
+    void previousSection();
     void select (int index);
 
     void poll();
@@ -43,6 +46,10 @@ public:
         BarBeat barBeat;
         bool continuePending = false;
         bool hasSet = false;             // a set file is open (it may still be empty)
+        juce::StringArray sections;      // marker names of the current song
+        int sectionIndex = -1, pendingJumpIndex = -1;
+        double ringRemainingSec = 0, ringTotalSec = 0;  // countdown: to the end, or to the vamp on a vamp ending
+        double warnSec = 30, alertSec = 10;
         EndMode endMode = EndMode::Stop;
     };
     Status getStatus() const;
@@ -56,6 +63,7 @@ public:
 
 private:
     bool isSong (int i) const;
+    int currentSectionIndex() const;
     std::shared_ptr<SongInstance> loadSong (int index);
     void cue (int index);
     void armNext();

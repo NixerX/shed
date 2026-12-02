@@ -18,6 +18,9 @@
 //       --continue-at T   press Continue at time T (repeatable)
 //       --stop-at T       press Stop at time T (repeatable)
 //       --play-at T       press Play at time T (repeatable)
+//       --jump-at T:N     jump to marker N at time T (lands on the next bar line)
+//       --clock M         MIDI clock: 0 off, 1 while playing, 2 always
+//       --streaming       stream stems from disk instead of loading them into RAM
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "../Core/ShowController.h"
 #include "../Core/Analysis.h"
@@ -155,11 +158,13 @@ static void makeDemo (const juce::File& dir)
 struct LogSink : MidiSink
 {
     juce::int64* clock = nullptr;
+    int clockTicks = 0;
     double sr = 48000;
     void sendBlock (const juce::MidiBuffer& b, int, double, const std::array<juce::String, 16>* routes) override
     {
         for (const auto m : b)
         {
+            if (m.getMessage().isMidiClock()) { ++clockTicks; continue; }
             const int ch = m.getMessage().getChannel();
             auto dest = (routes != nullptr && ch >= 1 && (*routes)[(size_t) ch - 1].isNotEmpty()) ? (*routes)[(size_t) ch - 1]
                                                                                                     : juce::String ("default");
@@ -169,7 +174,7 @@ struct LogSink : MidiSink
     }
 };
 
-static int render (const juce::StringArray& args)
+static int render (juce::StringArray args)
 {
     if (args.size() < 3)
     {
@@ -179,8 +184,19 @@ static int render (const juce::StringArray& args)
     double seconds = 60, sr = 48000, autoPlay = 1.0;
     int outs = 20, block = 256, clickOut = 17;
     std::vector<double> continues, stops, plays;
+    std::vector<std::pair<double, int>> jumps;   // --jump-at T:markerIndex
+    bool streaming = false;
+    int clockMode = 0;
+    for (int i = 3; i < args.size(); ++i)
+        if (args[i] == "--streaming") { streaming = true; args.remove (i--); }
     for (int i = 3; i + 1 < args.size(); i += 2)
     {
+        if (args[i] == "--jump-at")
+        {
+            jumps.push_back ({ args[i + 1].upToFirstOccurrenceOf (":", false, false).getDoubleValue(),
+                               args[i + 1].fromFirstOccurrenceOf (":", false, false).getIntValue() });
+            continue;
+        }
         auto k = args[i]; auto v = args[i + 1].getDoubleValue();
         if (k == "--seconds") seconds = v;
         else if (k == "--sr") sr = v;
@@ -191,6 +207,7 @@ static int render (const juce::StringArray& args)
         else if (k == "--continue-at") continues.push_back (v);
         else if (k == "--stop-at") stops.push_back (v);
         else if (k == "--play-at") plays.push_back (v);
+        else if (k == "--clock") clockMode = (int) v;
     }
 
     juce::AudioFormatManager fm;
@@ -207,6 +224,8 @@ static int render (const juce::StringArray& args)
         ShowController show (engine, fm);
         LoadDefaults defaults;
         defaults.clickOuts = { clickOut - 1 };
+        defaults.ramPreload = ! streaming;
+        engine.setMidiClockMode (clockMode);
         show.setDefaults (defaults);
         auto in = juce::File::getCurrentWorkingDirectory().getChildFile (args[1]);
         juce::String err;
@@ -233,6 +252,7 @@ static int render (const juce::StringArray& args)
             for (auto c : continues) if (c >= t && c < tEnd) { out (juce::String::formatted ("%9.4f  >> CONTINUE", t)); show.continueVamp(); }
             for (auto s : stops)     if (s >= t && s < tEnd) { out (juce::String::formatted ("%9.4f  >> STOP", t)); show.stop(); }
             for (auto s : plays)     if (s >= t && s < tEnd) { out (juce::String::formatted ("%9.4f  >> PLAY", t)); show.play(); }
+            for (auto& j : jumps)    if (j.first >= t && j.first < tEnd) { out (juce::String::formatted ("%9.4f  >> JUMP to section %d", t, j.second)); show.jumpToSection (j.second); }
 
             auto st = show.getStatus();
             if (st.phase == ShowController::Phase::Cued && autoPlay >= 0)
@@ -266,6 +286,7 @@ static int render (const juce::StringArray& args)
             }
             for (auto& p : show.takeProblems()) out ("PROBLEM " + p);
         }
+        out ("MIDI clock ticks sent: " + juce::String (sink.clockTicks));
         writeWav (juce::File::getCurrentWorkingDirectory().getChildFile (args[2]), all, sr);
         out ("Wrote " + args[2]);
     }

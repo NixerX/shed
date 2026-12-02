@@ -77,7 +77,8 @@ struct SongEditor::StemRow : public juce::Component
 {
     juce::TextEditor name, out, gain;
     juce::Label file;
-    juce::ToggleButton mute { "Mute" };
+    juce::Slider fader { juce::Slider::LinearHorizontal, juce::Slider::NoTextBox };
+    juce::ToggleButton mute { "Mute" }, pad { "Pad -12" };
     juce::TextButton del { "X" };
     juce::String filePath;   // relative to the song folder, or absolute for a stem just added
     std::function<void()> onDelete;
@@ -90,8 +91,18 @@ struct SongEditor::StemRow : public juce::Component
         file.setText (juce::File::createFileWithoutCheckingPath (d.file).getFileName(), juce::dontSendNotification);
         file.setColour (juce::Label::textColourId, dim);
         mute.setToggleState (d.mute, juce::dontSendNotification);
+        pad.setToggleState (d.pad, juce::dontSendNotification);
+        // +-6 dB fader for the quick moves, the box for exact values, Pad for the big cut
+        fader.setRange (-6.0, 6.0, 0.1);
+        fader.setDoubleClickReturnValue (true, 0.0);
+        fader.setValue (juce::jlimit (-6.0, 6.0, (double) d.gainDb), juce::dontSendNotification);
+        fader.onValueChange = [this] { gain.setText (num (fader.getValue(), 1), juce::dontSendNotification); };
+        gain.onTextChange = [this]
+        {
+            fader.setValue (juce::jlimit (-6.0, 6.0, gain.getText().getDoubleValue()), juce::dontSendNotification);
+        };
         del.onClick = [this] { if (onDelete) onDelete(); };
-        for (auto* c : std::initializer_list<juce::Component*> { &name, &file, &out, &gain, &mute, &del })
+        for (auto* c : std::initializer_list<juce::Component*> { &name, &file, &out, &fader, &gain, &pad, &mute, &del })
             addAndMakeVisible (c);
     }
     StemDef read() const
@@ -102,16 +113,19 @@ struct SongEditor::StemRow : public juce::Component
         d.outs = outsFromString (out.getText());
         d.gainDb = (float) gain.getText().getDoubleValue();
         d.mute = mute.getToggleState();
+        d.pad = pad.getToggleState();
         return d;
     }
     void resized() override
     {
         auto r = getLocalBounds().reduced (0, 2);
-        name.setBounds (r.removeFromLeft (170)); r.removeFromLeft (6);
-        file.setBounds (r.removeFromLeft (190)); r.removeFromLeft (6);
-        out.setBounds (r.removeFromLeft (70)); r.removeFromLeft (6);
-        gain.setBounds (r.removeFromLeft (60)); r.removeFromLeft (6);
-        mute.setBounds (r.removeFromLeft (70)); r.removeFromLeft (6);
+        name.setBounds (r.removeFromLeft (140)); r.removeFromLeft (4);
+        file.setBounds (r.removeFromLeft (130)); r.removeFromLeft (4);
+        out.setBounds (r.removeFromLeft (54)); r.removeFromLeft (4);
+        fader.setBounds (r.removeFromLeft (150)); r.removeFromLeft (4);
+        gain.setBounds (r.removeFromLeft (48)); r.removeFromLeft (4);
+        pad.setBounds (r.removeFromLeft (82)); r.removeFromLeft (2);
+        mute.setBounds (r.removeFromLeft (62)); r.removeFromLeft (4);
         del.setBounds (r.removeFromLeft (30));
     }
 };
@@ -157,8 +171,8 @@ class SongEditor::Content : public juce::Component
 {
 public:
     // song
-    juce::TextEditor name, gap, countIn;
-    juce::ComboBox endBox;
+    juce::TextEditor name, gap, warnSec, alertSec;
+    juce::ComboBox endBox, countIn, clockBox;
     // tempo
     juce::OwnedArray<TempoRow> tempoRows;
     juce::TextButton addTempo { "+ Tempo / time change" }, detect { "Detect tempo" }, times2 { "x2" }, div2 { "/2" };
@@ -209,13 +223,16 @@ SongEditor::SongEditor (juce::AudioFormatManager& fm, SongDef def, bool newSong,
     content = std::make_unique<Content>();
     auto& c = *content;
 
-    for (auto* e : { &c.name, &c.gap, &c.countIn, &c.startOffset, &c.clickOut, &c.clickGain, &c.accentHz, &c.beatHz, &c.cueOut })
+    for (auto* e : { &c.name, &c.gap, &c.warnSec, &c.alertSec, &c.startOffset, &c.clickOut, &c.clickGain, &c.accentHz, &c.beatHz, &c.cueOut })
         c.addAndMakeVisible (e);
     for (auto* b : { &c.addTempo, &c.detect, &c.times2, &c.div2, &c.findBar1, &c.addStems, &c.addMarker,
                      &c.chooseClickFile, &c.chooseMidi, &c.clearMidi })
         c.addAndMakeVisible (b);
-    for (auto* b : { &c.endBox, &c.clickMode, &c.clickPattern })
+    for (auto* b : { &c.endBox, &c.clickMode, &c.clickPattern, &c.countIn, &c.clockBox })
         c.addAndMakeVisible (b);
+    c.countIn.addItem ("Default", 1);
+    for (int i = 0; i <= 8; ++i) c.countIn.addItem (juce::String (i) + (i == 1 ? " bar" : " bars"), i + 2);
+    c.clockBox.addItemList ({ "Default (Settings)", "Off for this song" }, 1);
     c.addAndMakeVisible (c.accentOne);
     c.addAndMakeVisible (c.accentPulse);
     c.addAndMakeVisible (c.clickFile);
@@ -341,7 +358,10 @@ void SongEditor::load (const SongDef& d)
     setupEditor (c.name, d.name, "Song name");
     c.endBox.setSelectedId ((int) d.end + 1, juce::dontSendNotification);
     setupEditor (c.gap, num (d.gapSeconds, 1), "5");
-    setupEditor (c.countIn, juce::String (d.countInBars), "1");
+    c.countIn.setSelectedId (d.countInBars < 0 ? 1 : d.countInBars + 2, juce::dontSendNotification);
+    c.clockBox.setSelectedId (d.midiClockOff ? 2 : 1, juce::dontSendNotification);
+    setupEditor (c.warnSec, d.warnSec >= 0 ? num (d.warnSec, 1) : juce::String(), "default");
+    setupEditor (c.alertSec, d.alertSec >= 0 ? num (d.alertSec, 1) : juce::String(), "default");
     setupEditor (c.startOffset, num (d.startOffsetSec, 4), "0");
 
     c.tempoRows.clear();
@@ -407,7 +427,10 @@ SongDef SongEditor::collect() const
     d.name = c.name.getText().trim();
     d.end = (EndMode) juce::jlimit (0, 3, c.endBox.getSelectedId() - 1);
     d.gapSeconds = juce::jmax (0.0, c.gap.getText().getDoubleValue());
-    d.countInBars = juce::jlimit (0, 8, c.countIn.getText().getIntValue());
+    d.countInBars = c.countIn.getSelectedId() <= 1 ? -1 : c.countIn.getSelectedId() - 2;
+    d.midiClockOff = c.clockBox.getSelectedId() == 2;
+    d.warnSec = c.warnSec.getText().trim().isEmpty() ? -1.0 : juce::jmax (0.0, c.warnSec.getText().getDoubleValue());
+    d.alertSec = c.alertSec.getText().trim().isEmpty() ? -1.0 : juce::jmax (0.0, c.alertSec.getText().getDoubleValue());
     d.startOffsetSec = c.startOffset.getText().getDoubleValue();
 
     d.tempo.clear();
@@ -458,10 +481,14 @@ void SongEditor::layoutContent()
 
     heading ("Song");
     label ("Name", x0, 60);           place (c.name, x0 + 60, 300);
-    label ("Count-in bars", x0 + 380, 100); place (c.countIn, x0 + 480, 50);
+    label ("Count-in", x0 + 380, 70); place (c.countIn, x0 + 450, 110);
     y += rowH;
     label ("Ends", x0, 60);           place (c.endBox, x0 + 60, 200);
     label ("Gap (s)", x0 + 280, 60);  place (c.gap, x0 + 340, 60);
+    label ("MIDI clock", x0 + 420, 80); place (c.clockBox, x0 + 500, 160);
+    y += rowH;
+    label ("Countdown ring: yellow at (s)", x0, 200); place (c.warnSec, x0 + 200, 60);
+    label ("red at (s)", x0 + 280, 80);  place (c.alertSec, x0 + 350, 60);
     y += rowH;
 
     heading ("Tempo and time signature");
@@ -485,7 +512,7 @@ void SongEditor::layoutContent()
     y += rowH;
 
     heading ("Stems");
-    label ("Name", x0, 170); label ("File", x0 + 176, 190); label ("Out", x0 + 372, 70); label ("dB", x0 + 448, 60);
+    label ("Name", x0, 140); label ("File", x0 + 144, 130); label ("Out", x0 + 278, 54); label ("Level (-6..+6, double-click = 0)", x0 + 336, 200);
     y += 22;
     for (auto* r : c.stemRows) { r->setBounds (x0, y, w - 24, rowH); y += rowH; }
     place (c.addStems, x0, 120);
@@ -576,6 +603,12 @@ void SongEditor::nudge (double seconds)
     content->startOffset.setText (num (v, 4));
 }
 
+double SongEditor::beatsPerBar() const
+{
+    auto t = content->tempoRows.isEmpty() ? TempoSegment {} : content->tempoRows.getFirst()->read();
+    return t.num * (4.0 / t.den) / pulseQuarters (t.pulse);
+}
+
 juce::Array<juce::File> SongEditor::analysisFiles() const
 {
     juce::Array<juce::File> all, drums;
@@ -598,9 +631,10 @@ void SongEditor::detectTempo()
     auto flag = alive;
     juce::Component::SafePointer<SongEditor> safe (this);
     auto& fm = formats;
-    juce::Thread::launch ([files, flag, safe, &fm]
+    const double bpb = beatsPerBar();
+    juce::Thread::launch ([files, flag, safe, &fm, bpb]
     {
-        auto a = analyseAudio (fm, files, 0.0);
+        auto a = analyseAudio (fm, files, 0.0, 90.0, bpb);
         juce::MessageManager::callAsync ([a, flag, safe]
         {
             if (! *flag || safe == nullptr) return;
@@ -608,8 +642,9 @@ void SongEditor::detectTempo()
             if (auto* r = safe->content->tempoRows.getFirst())
                 r->bpm.setText (num (a.bpm, 2));
             safe->content->startOffset.setText (num (a.startOffsetSec, 4));
-            safe->setStatus ("Heard about " + num (a.bpm, 1) + " BPM, bar 1 at " + num (a.startOffsetSec, 3)
-                             + " s. Half or double? Use x2 / /2, then Find bar 1.");
+            safe->setStatus ("Heard about " + num (a.bpm, 1) + " BPM, bar 1 at " + num (a.startOffsetSec, 3) + " s"
+                             + (a.barsMovedBack > 0 ? " (kept the " + juce::String (a.barsMovedBack) + "-bar intro)" : juce::String())
+                             + ". Half or double? Use x2 / /2, then Find bar 1.");
         });
     });
 }
@@ -623,15 +658,18 @@ void SongEditor::findBarOne()
     auto flag = alive;
     juce::Component::SafePointer<SongEditor> safe (this);
     auto& fm = formats;
-    juce::Thread::launch ([files, bpm, flag, safe, &fm]
+    const double bpb = beatsPerBar();
+    juce::Thread::launch ([files, bpm, flag, safe, &fm, bpb]
     {
-        auto a = analyseAudio (fm, files, bpm);
+        auto a = analyseAudio (fm, files, bpm, 90.0, bpb);
         juce::MessageManager::callAsync ([a, flag, safe]
         {
             if (! *flag || safe == nullptr) return;
             if (! a.ok) { safe->setStatus ("Couldn't find bar 1: " + a.note, true); return; }
             safe->content->startOffset.setText (num (a.startOffsetSec, 4));
-            safe->setStatus ("Bar 1 at " + num (a.startOffsetSec, 3) + " s. If it's a beat or a bar off, use the nudge buttons.");
+            safe->setStatus ("Bar 1 at " + num (a.startOffsetSec, 3) + " s"
+                             + (a.barsMovedBack > 0 ? " (kept the " + juce::String (a.barsMovedBack) + "-bar intro)" : juce::String())
+                             + ". If it's a beat or a bar off, use the nudge buttons.");
         });
     });
 }

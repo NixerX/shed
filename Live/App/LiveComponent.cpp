@@ -1,5 +1,6 @@
 #include "LiveComponent.h"
 #include "SongEditor.h"
+#include "BinaryData.h"
 
 using namespace shedlive;
 
@@ -79,6 +80,13 @@ void AppMidiSink::setMainOutput (const juce::String& name)
     mainName = name;
 }
 
+void AppMidiSink::setClockOutput (const juce::String& name)
+{
+    ensureOpen ({ name });
+    juce::SpinLock::ScopedLockType sl (lock);
+    clockName = name;
+}
+
 void AppMidiSink::setDefaultRoutes (const std::array<juce::String, 16>& r)
 {
     juce::StringArray names;
@@ -101,9 +109,12 @@ void AppMidiSink::sendBlock (const juce::MidiBuffer& events, int, double sampleR
 
     for (const auto m : events)
     {
-        const int ch = m.getMessage().getChannel();
+        const auto& msg = m.getMessage();
+        const int ch = msg.getChannel();
         juce::MidiOutput* out = nullptr;
-        if (ch >= 1 && ch <= 16)
+        if (msg.isMidiClock() || msg.isMidiStart() || msg.isMidiStop() || msg.isMidiContinue())
+            out = find (clockName);
+        else if (ch >= 1 && ch <= 16)
         {
             if (routes != nullptr) out = find ((*routes)[(size_t) ch - 1]);
             if (out == nullptr)    out = find (defaultRoutes[(size_t) ch - 1]);
@@ -139,6 +150,8 @@ juce::String actionName (Action a)
         case Action::Next:      return "Next song";
         case Action::Previous:  return "Previous song";
         case Action::Continue:  return "Continue (exit vamp)";
+        case Action::NextSection: return "Jump to next section";
+        case Action::PrevSection: return "Jump to previous section";
         case Action::Count:     break;
     }
     return {};
@@ -203,6 +216,15 @@ public:
     ShowController::Status status;
     juce::StringArray problems;
     std::function<void (int field)> onEditField;   // 0 name, 1 bpm, 2 time sig
+    std::function<void (int section)> onJump;       // click a section chip while playing
+
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (e.mouseWasDraggedSinceMouseDown() || ! onJump) return;
+        for (size_t i = 0; i < chipAreas.size(); ++i)
+            if (chipAreas[i].contains (e.getPosition().toFloat()))
+                onJump ((int) i);
+    }
 
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
@@ -268,8 +290,31 @@ public:
         if (s.phase == P::Empty) title = s.hasSet ? "Add songs: + Song, Import Song, or drag folders in" : "Open or make a set to start";
         g.drawFittedText (title, nameArea.toNearestInt(), juce::Justification::centredLeft, 1);
 
-        // ---- bar.beat ----
+        // ---- bar.beat, with the countdown ring on the right ----
         auto big = area.removeFromTop (juce::jlimit (60.0f, 150.0f, getHeight() * 0.27f));
+        if (s.ringTotalSec > 0 && s.phase != P::Empty && s.phase != P::EndOfSet)
+        {
+            auto ring = big.removeFromRight (big.getHeight()).reduced (6.0f);
+            const float frac = (float) juce::jlimit (0.0, 1.0, s.ringRemainingSec / s.ringTotalSec);
+            const auto col = s.ringRemainingSec <= s.alertSec ? red : s.ringRemainingSec <= s.warnSec ? amber : green;
+            const float th = ring.getWidth() * 0.11f;
+            juce::Path bgArc, arc;
+            bgArc.addCentredArc (ring.getCentreX(), ring.getCentreY(), ring.getWidth() / 2 - th / 2, ring.getHeight() / 2 - th / 2,
+                                 0.0f, 0.0f, juce::MathConstants<float>::twoPi, true);
+            g.setColour (juce::Colours::white.withAlpha (0.08f));
+            g.strokePath (bgArc, juce::PathStrokeType (th));
+            if (frac > 0.0f)
+            {
+                arc.addCentredArc (ring.getCentreX(), ring.getCentreY(), ring.getWidth() / 2 - th / 2, ring.getHeight() / 2 - th / 2,
+                                   0.0f, 0.0f, juce::MathConstants<float>::twoPi * frac, true);
+                g.setColour (col);
+                g.strokePath (arc, juce::PathStrokeType (th, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            }
+            g.setColour (s.ringRemainingSec <= s.warnSec ? col : text);
+            g.setFont (mono (ring.getHeight() * 0.24f));
+            g.drawText (fmtTime (s.ringRemainingSec), ring, juce::Justification::centred);
+            big.removeFromRight (10.0f);
+        }
         juce::String bb;
         if (s.phase == P::CountIn)
             bb = "IN " + juce::String (s.barBeat.beat);
@@ -293,6 +338,28 @@ public:
         g.drawText (sigStr, sigArea, juce::Justification::centredLeft);
         g.setColour (text);
         g.drawText (s.section, row, juce::Justification::centredRight);
+
+        // ---- sections: click one while playing to jump there on the next bar ----
+        chipAreas.clear();
+        if (! s.sections.isEmpty() && showTempo)
+        {
+            area.removeFromTop (6.0f);
+            auto chips = area.removeFromTop (30.0f);
+            g.setFont (font (15.0f, true));
+            for (int i = 0; i < s.sections.size(); ++i)
+            {
+                const float w = juce::GlyphArrangement::getStringWidth (juce::Font (font (15.0f, true)), s.sections[i]) + 22.0f;
+                if (w > chips.getWidth()) break;
+                auto chip = chips.removeFromLeft (w).reduced (0, 2);
+                chips.removeFromLeft (6.0f);
+                const bool cur = i == s.sectionIndex, pending = i == s.pendingJumpIndex;
+                g.setColour (pending ? cyan : cur ? accent : juce::Colours::white.withAlpha (0.08f));
+                g.fillRoundedRectangle (chip, 6.0f);
+                g.setColour (pending || cur ? juce::Colours::black : text);
+                g.drawText (s.sections[i], chip, juce::Justification::centred);
+                chipAreas.push_back (chip);
+            }
+        }
 
         // ---- progress ----
         area.removeFromTop (8.0f);
@@ -357,6 +424,7 @@ public:
 
 private:
     juce::Rectangle<float> nameArea, bpmArea, sigArea;
+    std::vector<juce::Rectangle<float>> chipAreas;
 };
 
 //==============================================================================
@@ -459,6 +527,16 @@ public:
         mainBox.onChange = [this] { apply(); };
         addAndMakeVisible (mainBox);
 
+        clockLabel.setText ("MIDI clock", juce::dontSendNotification);
+        addAndMakeVisible (clockLabel);
+        clockMode.addItemList ({ "Off", "While playing", "Always" }, 1);
+        clockMode.setSelectedId (owner.getSettings().getIntValue ("midiClockMode", 1) + 1, juce::dontSendNotification);
+        clockMode.onChange = [this] { apply(); };
+        addAndMakeVisible (clockMode);
+        fill (clockOut, owner.getMidiSink().getClockOutput(), "(main out)");
+        clockOut.onChange = [this] { apply(); };
+        addAndMakeVisible (clockOut);
+
         const auto& routes = owner.getMidiSink().getDefaultRoutes();
         for (int ch = 0; ch < 16; ++ch)
         {
@@ -477,6 +555,11 @@ public:
         auto m = r.removeFromTop (32);
         mainLabel.setBounds (m.removeFromLeft (120));
         mainBox.setBounds (m.removeFromLeft (300).reduced (0, 2));
+        auto c = r.removeFromTop (32);
+        clockLabel.setBounds (c.removeFromLeft (120));
+        clockMode.setBounds (c.removeFromLeft (140).reduced (0, 2));
+        c.removeFromLeft (8);
+        clockOut.setBounds (c.removeFromLeft (220).reduced (0, 2));
         r.removeFromTop (10);
         const int colW = r.getWidth() / 2;
         for (int ch = 0; ch < 16; ++ch)
@@ -516,6 +599,8 @@ private:
     {
         auto& s = owner.getSettings();
         s.setValue ("midiMain", read (mainBox));
+        s.setValue ("midiClockMode", clockMode.getSelectedId() - 1);
+        s.setValue ("midiClockOut", read (clockOut));
         for (int ch = 0; ch < 16; ++ch)
             s.setValue ("midiRoute" + juce::String (ch + 1), read (*boxes[ch]));
         owner.midiSettingsChanged();
@@ -523,8 +608,8 @@ private:
 
     LiveComponent& owner;
     juce::StringArray names;
-    juce::Label info, mainLabel;
-    juce::ComboBox mainBox;
+    juce::Label info, mainLabel, clockLabel;
+    juce::ComboBox mainBox, clockMode, clockOut;
     juce::OwnedArray<juce::Label> labels;
     juce::OwnedArray<juce::ComboBox> boxes;
 };
@@ -554,6 +639,32 @@ public:
         };
         addAndMakeVisible (clickOut);
         addAndMakeVisible (cueOut);
+
+        countLabel.setText ("Count-in", juce::dontSendNotification);
+        addAndMakeVisible (countLabel);
+        for (int i = 0; i <= 8; ++i) countIn.addItem (juce::String (i) + (i == 1 ? " bar" : " bars"), i + 1);
+        countIn.setSelectedId (s.getIntValue ("defaultCountIn", 1) + 1, juce::dontSendNotification);
+        addAndMakeVisible (countIn);
+        ringLabel.setText ("Countdown ring: yellow / red at (s)", juce::dontSendNotification);
+        addAndMakeVisible (ringLabel);
+        warn.setText (s.getValue ("warnSec", "30"), juce::dontSendNotification);
+        alert.setText (s.getValue ("alertSec", "10"), juce::dontSendNotification);
+        addAndMakeVisible (warn);
+        addAndMakeVisible (alert);
+        ram.setToggleState (s.getBoolValue ("ramPreload", true), juce::dontSendNotification);
+        addAndMakeVisible (ram);
+        auto save = [this]
+        {
+            auto& st = owner.getSettings();
+            st.setValue ("defaultCountIn", countIn.getSelectedId() - 1);
+            st.setValue ("warnSec", warn.getText().trim());
+            st.setValue ("alertSec", alert.getText().trim());
+            st.setValue ("ramPreload", ram.getToggleState());
+            owner.defaultsChanged();
+        };
+        countIn.onChange = save;
+        warn.onTextChange = alert.onTextChange = save;
+        ram.onClick = save;
         libPath.setText (owner.getLibraryDir().getFullPathName(), juce::dontSendNotification);
         libPath.setColour (juce::Label::textColourId, dim);
         addAndMakeVisible (libPath);
@@ -578,6 +689,12 @@ public:
         clickLabel.setBounds (a.removeFromLeft (120)); clickOut.setBounds (a.removeFromLeft (100).reduced (0, 3));
         auto b = r.removeFromTop (34);
         cueLabel.setBounds (b.removeFromLeft (120)); cueOut.setBounds (b.removeFromLeft (100).reduced (0, 3));
+        auto ci = r.removeFromTop (34);
+        countLabel.setBounds (ci.removeFromLeft (120)); countIn.setBounds (ci.removeFromLeft (120).reduced (0, 3));
+        auto rr = r.removeFromTop (34);
+        ringLabel.setBounds (rr.removeFromLeft (240)); warn.setBounds (rr.removeFromLeft (50).reduced (0, 3));
+        rr.removeFromLeft (6); alert.setBounds (rr.removeFromLeft (50).reduced (0, 3));
+        ram.setBounds (r.removeFromTop (34));
         r.removeFromTop (12);
         auto c = r.removeFromTop (34);
         libLabel.setBounds (c.removeFromLeft (120)); libBtn.setBounds (c.removeFromLeft (100).reduced (0, 3));
@@ -586,8 +703,10 @@ public:
 
 private:
     LiveComponent& owner;
-    juce::Label info, clickLabel, cueLabel, libLabel, libPath;
-    juce::TextEditor clickOut, cueOut;
+    juce::Label info, clickLabel, cueLabel, libLabel, libPath, countLabel, ringLabel;
+    juce::TextEditor clickOut, cueOut, warn, alert;
+    juce::ComboBox countIn;
+    juce::ToggleButton ram { "Load songs into RAM (instant starts, gapless jumps, no disk hiccups; uses more memory)" };
     juce::TextButton libBtn { "Choose..." };
     std::unique_ptr<juce::FileChooser> chooser;
 };
@@ -614,6 +733,19 @@ juce::StringArray LiveComponent::midiOutputNames()
     for (auto& d : juce::MidiOutput::getAvailableDevices())
         n.add (d.name);
     return n;
+}
+
+LoadDefaults LiveComponent::readDefaults()
+{
+    auto& s = getSettings();
+    LoadDefaults d;
+    d.clickOuts = outsFromString (s.getValue ("defaultClickOut", "17"));
+    d.cueOuts = outsFromString (s.getValue ("defaultCueOut", ""));
+    d.countInBars = juce::jlimit (0, 8, s.getIntValue ("defaultCountIn", 1));
+    d.ramPreload = s.getBoolValue ("ramPreload", true);
+    d.warnSec = s.getValue ("warnSec", "30").getDoubleValue();
+    d.alertSec = s.getValue ("alertSec", "10").getDoubleValue();
+    return d;
 }
 
 LiveComponent::LiveComponent()
@@ -649,6 +781,8 @@ LiveComponent::LiveComponent()
     for (int ch = 0; ch < 16; ++ch)
         routes[(size_t) ch] = settings.getValue ("midiRoute" + juce::String (ch + 1));
     midiSink.setDefaultRoutes (routes);
+    midiSink.setClockOutput (settings.getValue ("midiClockOut"));
+    engine.setMidiClockMode (settings.getIntValue ("midiClockMode", 1));
     engine.setMidiSink (&midiSink);
 
     for (int i = 0; i < (int) Action::Count; ++i)
@@ -656,19 +790,15 @@ LiveComponent::LiveComponent()
 
     show = std::make_unique<ShowController> (engine, formats);
     show->onChange = [this] { refreshList(); };
-    {
-        LoadDefaults d;
-        d.clickOuts = outsFromString (settings.getValue ("defaultClickOut", "17"));
-        d.cueOuts = outsFromString (settings.getValue ("defaultCueOut", ""));
-        show->setDefaults (d);
-    }
+    show->setDefaults (readDefaults());
 
     // ---- UI ----
     display = std::make_unique<ShowDisplay>();
-    display->onEditField = [this] (int f) { editCurrentField (f); };
+    display->onEditField = [this] (int f) { if (! locked) editCurrentField (f); };
+    display->onJump = [this] (int i) { show->jumpToSection (i); };
     addAndMakeVisible (*display);
 
-    for (auto* b : { &openSetBtn, &newSetBtn, &importBtn, &saveSetBtn, &settingsBtn,
+    for (auto* b : { &openSetBtn, &newSetBtn, &importBtn, &saveSetBtn, &settingsBtn, &lockBtn, &helpBtn,
                      &editBtn, &removeBtn, &addSongBtn, &addInterludeBtn,
                      &prevBtn, &stopBtn, &playBtn, &continueBtn, &nextBtn })
     {
@@ -680,6 +810,9 @@ LiveComponent::LiveComponent()
     importBtn.onClick = [this] { chooseImportSong(); };
     saveSetBtn.onClick = [this] { saveSet(); };
     settingsBtn.onClick = [this] { showSettings(); };
+    lockBtn.onClick = [this] { setLocked (! locked); };
+    helpBtn.onClick = [this] { showManual(); };
+    lockBtn.setClickingTogglesState (false);
     editBtn.onClick = [this] { editSong (show->getStatus().cursor); };
     removeBtn.onClick = [this] { removeItem(); };
     addSongBtn.onClick = [this] { chooseAddSong(); };
@@ -736,6 +869,8 @@ LiveComponent::LiveComponent()
 
     deviceManager.addAudioCallback (this);
     changeListenerCallback (&deviceManager);
+
+    setLocked (settings.getBoolValue ("locked", false));
 
     // straight back into the last set, so a box that boots into Shed Live is ready to go
     auto last = juce::File (settings.getValue ("lastSet"));
@@ -802,15 +937,14 @@ void LiveComponent::midiSettingsChanged()
     for (int ch = 0; ch < 16; ++ch)
         routes[(size_t) ch] = s.getValue ("midiRoute" + juce::String (ch + 1));
     midiSink.setDefaultRoutes (routes);
+    midiSink.setClockOutput (s.getValue ("midiClockOut"));
+    engine.setMidiClockMode (s.getIntValue ("midiClockMode", 1));
     changeListenerCallback (&deviceManager);
 }
 
 void LiveComponent::defaultsChanged()
 {
-    LoadDefaults d;
-    d.clickOuts = outsFromString (getSettings().getValue ("defaultClickOut", "17"));
-    d.cueOuts = outsFromString (getSettings().getValue ("defaultCueOut", ""));
-    show->setDefaults (d);
+    show->setDefaults (readDefaults());
     if (! engine.isPlaying())
         show->reloadAll();
 }
@@ -902,6 +1036,8 @@ void LiveComponent::trigger (Action a)
         case Action::Next:     show->next(); break;
         case Action::Previous: show->previous(); break;
         case Action::Continue: show->continueVamp(); break;
+        case Action::NextSection: show->nextSection(); break;
+        case Action::PrevSection: show->previousSection(); break;
         case Action::Count:    break;
     }
 }
@@ -914,6 +1050,8 @@ bool LiveComponent::keyPressed (const juce::KeyPress& k)
     if (k == juce::KeyPress::rightKey || k == juce::KeyPress::downKey) { trigger (Action::Next); return true; }
     if (k == juce::KeyPress::leftKey || k == juce::KeyPress::upKey)    { trigger (Action::Previous); return true; }
     if (k.getTextCharacter() == 'c' || k.getTextCharacter() == 'C')    { trigger (Action::Continue); return true; }
+    if (k.getTextCharacter() == ']')                                   { trigger (Action::NextSection); return true; }
+    if (k.getTextCharacter() == '[')                                   { trigger (Action::PrevSection); return true; }
     if (k == juce::KeyPress (juce::KeyPress::F11Key))                  { toggleFullScreen(); return true; }
     return false;
 }
@@ -930,9 +1068,11 @@ void LiveComponent::timerCallback()
 
     const bool playing = engine.isPlaying();
     for (auto* b : { &editBtn, &removeBtn, &addSongBtn, &addInterludeBtn, &openSetBtn, &newSetBtn,
-                     &importBtn, &prevBtn, &nextBtn })
-        b->setEnabled (! playing);
-    endBox.setEnabled (! playing);
+                     &importBtn, &saveSetBtn, &settingsBtn })
+        b->setEnabled (! playing && ! locked);
+    prevBtn.setEnabled (! playing);
+    nextBtn.setEnabled (! playing);
+    endBox.setEnabled (! playing && ! locked);
     continueBtn.setEnabled (playing);
 
     if (st.cursor != lastCursor)
@@ -963,6 +1103,9 @@ void LiveComponent::resized()
     auto bar = r.removeFromTop (34);
     for (auto* b : { &openSetBtn, &newSetBtn, &importBtn, &saveSetBtn, &settingsBtn })
         b->setBounds (bar.removeFromLeft (b == &importBtn ? 116 : 96).reduced (2, 0));
+    bar.removeFromLeft (10);
+    lockBtn.setBounds (bar.removeFromLeft (110).reduced (2, 0));
+    helpBtn.setBounds (bar.removeFromLeft (70).reduced (2, 0));
     deviceLabel.setBounds (bar.reduced (6, 0));
     r.removeFromTop (8);
 
@@ -1048,7 +1191,7 @@ void LiveComponent::listBoxItemClicked (int row, const juce::MouseEvent& e)
         return;
     show->select (row);
 
-    if (e.mods.isPopupMenu())
+    if (e.mods.isPopupMenu() && ! locked)
     {
         juce::PopupMenu m;
         const bool isSong = row < getNumRows() && show->getSet().items[(size_t) row].type == SetItem::Type::Song;
@@ -1069,13 +1212,13 @@ void LiveComponent::listBoxItemClicked (int row, const juce::MouseEvent& e)
 
 void LiveComponent::listBoxItemDoubleClicked (int row, const juce::MouseEvent&)
 {
-    if (! engine.isPlaying())
+    if (! engine.isPlaying() && ! locked)
         renameItem (row);
 }
 
 juce::var LiveComponent::getDragSourceDescription (const juce::SparseSet<int>& rows)
 {
-    if (engine.isPlaying() || rows.isEmpty())
+    if (engine.isPlaying() || locked || rows.isEmpty())
         return {};
     return rowDragPrefix + juce::String (rows[0]);
 }
@@ -1136,7 +1279,7 @@ void LiveComponent::fileDragExit (const juce::StringArray&)
 
 bool LiveComponent::isInterestedInFileDrag (const juce::StringArray&)
 {
-    return ! engine.isPlaying();
+    return ! engine.isPlaying() && ! locked;
 }
 
 void LiveComponent::filesDropped (const juce::StringArray& paths, int x, int y)
@@ -1218,6 +1361,11 @@ void LiveComponent::refreshEditControls()
 
 bool LiveComponent::canEdit (bool complain)
 {
+    if (locked)
+    {
+        if (complain) addProblems ({ "Show is locked - hit Unlock to edit" });
+        return false;
+    }
     if (engine.isPlaying())
     {
         if (complain) addProblems ({ "Stop playback to edit" });
@@ -1579,6 +1727,39 @@ void LiveComponent::showSettings()
     juce::DialogWindow::LaunchOptions o;
     o.content.setOwned (new SettingsPanel (*this));
     o.dialogTitle = "Shed Live settings";
+    o.dialogBackgroundColour = bg;
+    o.escapeKeyTriggersCloseButton = true;
+    o.useNativeTitleBar = true;
+    o.resizable = true;
+    o.launchAsync();
+}
+
+void LiveComponent::setLocked (bool l)
+{
+    locked = l;
+    getSettings().setValue ("locked", l);
+    lockBtn.setButtonText (l ? "Unlock" : "Lock");
+    lockBtn.setColour (juce::TextButton::buttonColourId, l ? red.withMultipliedBrightness (0.55f)
+                                                           : getLookAndFeel().findColour (juce::TextButton::buttonColourId));
+    lockBtn.setTooltip (l ? "Show lock is on: playback works, editing is off" : "Lock the show: no editing, drag and drop or settings");
+    dropHint.setText (l ? "SHOW LOCKED - playback only" : "drag to reorder - drop song folders, stems or audio here - double-click to rename",
+                      juce::dontSendNotification);
+    dropHint.setColour (juce::Label::textColourId, l ? red : dim.withAlpha (0.7f));
+}
+
+void LiveComponent::showManual()
+{
+    auto* ed = new juce::TextEditor();
+    ed->setMultiLine (true);
+    ed->setReadOnly (true);
+    ed->setScrollbarsShown (true);
+    ed->setFont (juce::FontOptions (16.0f));
+    ed->setText (juce::String::fromUTF8 (BinaryData::ShedLiveManual_md, BinaryData::ShedLiveManual_mdSize));
+    ed->setColour (juce::TextEditor::backgroundColourId, panel);
+    ed->setSize (820, 700);
+    juce::DialogWindow::LaunchOptions o;
+    o.content.setOwned (ed);
+    o.dialogTitle = "Shed Live manual";
     o.dialogBackgroundColour = bg;
     o.escapeKeyTriggersCloseButton = true;
     o.useNativeTitleBar = true;

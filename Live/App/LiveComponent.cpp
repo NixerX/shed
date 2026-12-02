@@ -1,4 +1,5 @@
 #include "LiveComponent.h"
+#include "SongEditor.h"
 
 using namespace shedlive;
 
@@ -25,32 +26,104 @@ juce::FontOptions mono (float h)
 {
     return juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), h, juce::Font::bold);
 }
+
+juce::String bpmText (double bpm)
+{
+    auto s = juce::String (bpm, 2);
+    return s.trimCharactersAtEnd ("0").trimCharactersAtEnd (".");
+}
+
+const juce::String rowDragPrefix = "shedlive-row:";
 } // namespace
 
 //==============================================================================
 // AppMidiSink
 //==============================================================================
-void AppMidiSink::setOutput (std::unique_ptr<juce::MidiOutput> o)
+AppMidiSink::AppMidiSink()
 {
-    if (o != nullptr)
-        o->startBackgroundThread();
+    for (auto& b : scratch)
+        b.ensureSize (4096);
+}
+
+juce::MidiOutput* AppMidiSink::find (const juce::String& name) const
+{
+    if (name.isEmpty()) return nullptr;
+    auto it = outputs.find (name);
+    return it != outputs.end() ? it->second.get() : nullptr;
+}
+
+void AppMidiSink::ensureOpen (const juce::StringArray& names)
+{
+    for (auto& n : names)
     {
-        juce::SpinLock::ScopedLockType sl (lock);
-        std::swap (out, o);
+        if (n.isEmpty()) continue;
+        {
+            juce::SpinLock::ScopedLockType sl (lock);
+            if (outputs.count (n) > 0) continue;
+        }
+        for (auto& d : juce::MidiOutput::getAvailableDevices())
+            if (d.name == n)
+                if (auto o = juce::MidiOutput::openDevice (d.identifier))
+                {
+                    o->startBackgroundThread();
+                    juce::SpinLock::ScopedLockType sl (lock);
+                    outputs[n] = std::move (o);
+                }
     }
-    // the old output (now in o) is closed here, outside the lock
 }
 
-juce::String AppMidiSink::getOutputName() const
+void AppMidiSink::setMainOutput (const juce::String& name)
 {
-    return out != nullptr ? out->getName() : juce::String ("(none)");
+    ensureOpen ({ name });
+    juce::SpinLock::ScopedLockType sl (lock);
+    mainName = name;
 }
 
-void AppMidiSink::sendBlock (const juce::MidiBuffer& events, int, double sampleRate)
+void AppMidiSink::setDefaultRoutes (const std::array<juce::String, 16>& r)
+{
+    juce::StringArray names;
+    for (auto& n : r) names.add (n);
+    ensureOpen (names);
+    juce::SpinLock::ScopedLockType sl (lock);
+    defaultRoutes = r;
+}
+
+void AppMidiSink::sendBlock (const juce::MidiBuffer& events, int, double sampleRate,
+                             const std::array<juce::String, 16>* routes)
 {
     juce::SpinLock::ScopedTryLockType tl (lock);
-    if (tl.isLocked() && out != nullptr)
-        out->sendBlockOfMessages (events, juce::Time::getMillisecondCounterHiRes() + latencyMs.load(), sampleRate);
+    if (! tl.isLocked())
+        return;
+
+    std::array<juce::MidiOutput*, 8> dest {};
+    size_t used = 0;
+    for (auto& b : scratch) b.clear();
+
+    for (const auto m : events)
+    {
+        const int ch = m.getMessage().getChannel();
+        juce::MidiOutput* out = nullptr;
+        if (ch >= 1 && ch <= 16)
+        {
+            if (routes != nullptr) out = find ((*routes)[(size_t) ch - 1]);
+            if (out == nullptr)    out = find (defaultRoutes[(size_t) ch - 1]);
+        }
+        if (out == nullptr) out = find (mainName);
+        if (out == nullptr) continue;
+
+        size_t i = 0;
+        while (i < used && dest[i] != out) ++i;
+        if (i == used)
+        {
+            if (used == dest.size()) continue;
+            dest[used++] = out;
+        }
+        scratch[i].addEvent (m.getMessage(), m.samplePosition);
+    }
+
+    const double when = juce::Time::getMillisecondCounterHiRes() + latencyMs.load();
+    for (size_t i = 0; i < used; ++i)
+        dest[i]->sendBlockOfMessages (scratch[i], when, sampleRate);
 }
 
 //==============================================================================
@@ -122,14 +195,23 @@ MidiBinding MidiBinding::fromMessage (const juce::MidiMessage& m)
 }
 
 //==============================================================================
-// The big status display
+// The big status display. Double-click the song name, the BPM or the time signature to edit them.
 //==============================================================================
 class ShowDisplay : public juce::Component
 {
 public:
     ShowController::Status status;
     juce::StringArray problems;
-    bool playing = false;
+    std::function<void (int field)> onEditField;   // 0 name, 1 bpm, 2 time sig
+
+    void mouseDoubleClick (const juce::MouseEvent& e) override
+    {
+        if (! onEditField) return;
+        const auto p = e.getPosition().toFloat();
+        if (nameArea.contains (p))  onEditField (0);
+        else if (bpmArea.contains (p)) onEditField (1);
+        else if (sigArea.contains (p)) onEditField (2);
+    }
 
     void paint (juce::Graphics& g) override
     {
@@ -152,7 +234,8 @@ public:
             case P::Playing:  pc = green; break;
             case P::Vamping:  pc = magenta; break;
             case P::Gap:      pc = cyan; phaseText << " " << juce::String (juce::jmax (0.0, s.gapRemainingSec), 1) << "s"; break;
-            case P::Empty: case P::EndOfSet: break;
+            case P::Empty:    phaseText = s.hasSet ? "EMPTY SET" : "NO SET"; break;
+            case P::EndOfSet: break;
         }
         g.setFont (font (20.0f, true));
         const float pillW = juce::GlyphArrangement::getStringWidth (juce::Font (font (20.0f, true)), phaseText) + 30.0f;
@@ -179,10 +262,11 @@ public:
         area.removeFromTop (6.0f);
         g.setColour (text);
         g.setFont (font (juce::jlimit (28.0f, 64.0f, getHeight() * 0.11f), true));
-        g.drawFittedText (s.phase == P::EndOfSet ? juce::String ("End of set")
-                                                 : s.phase == P::Empty ? juce::String ("Open a set to start") : s.songName,
-                          area.removeFromTop (juce::jlimit (36.0f, 72.0f, getHeight() * 0.13f)).toNearestInt(),
-                          juce::Justification::centredLeft, 1);
+        nameArea = area.removeFromTop (juce::jlimit (36.0f, 72.0f, getHeight() * 0.13f));
+        juce::String title = s.songName;
+        if (s.phase == P::EndOfSet) title = "End of set";
+        if (s.phase == P::Empty) title = s.hasSet ? "Add songs: + Song, Import Song, or drag folders in" : "Open or make a set to start";
+        g.drawFittedText (title, nameArea.toNearestInt(), juce::Justification::centredLeft, 1);
 
         // ---- bar.beat ----
         auto big = area.removeFromTop (juce::jlimit (60.0f, 150.0f, getHeight() * 0.27f));
@@ -195,12 +279,18 @@ public:
         g.setFont (mono (big.getHeight() * 0.9f));
         g.drawText (bb, big, juce::Justification::centredLeft);
 
-        // ---- tempo / section ----
+        // ---- tempo / sig / section ----
         auto row = area.removeFromTop (34.0f);
         g.setFont (font (24.0f, true));
         g.setColour (accent);
-        juce::String tempo = juce::String (s.barBeat.bpm, 1) + " BPM   " + juce::String (s.barBeat.num) + "/" + juce::String (s.barBeat.den);
-        g.drawText (tempo, row.removeFromLeft (row.getWidth() * 0.5f), juce::Justification::centredLeft);
+        const bool showTempo = s.phase != P::Empty && s.phase != P::EndOfSet;
+        const juce::String bpmStr = showTempo ? bpmText (s.barBeat.bpm) + " BPM" : juce::String();
+        const juce::String sigStr = showTempo ? juce::String (s.barBeat.num) + "/" + juce::String (s.barBeat.den) : juce::String();
+        const float bw = juce::GlyphArrangement::getStringWidth (juce::Font (font (24.0f, true)), bpmStr) + 24.0f;
+        bpmArea = row.removeFromLeft (bw);
+        g.drawText (bpmStr, bpmArea, juce::Justification::centredLeft);
+        sigArea = row.removeFromLeft (80.0f);
+        g.drawText (sigStr, sigArea, juce::Justification::centredLeft);
         g.setColour (text);
         g.drawText (s.section, row, juce::Justification::centredRight);
 
@@ -218,10 +308,13 @@ public:
         auto times = area.removeFromTop (26.0f);
         g.setFont (font (18.0f));
         g.setColour (dim);
-        g.drawText (fmtTime (juce::jmax (0.0, s.positionSec)) + " / " + fmtTime (s.lengthSec), times, juce::Justification::centredLeft);
-        g.drawText ("-" + fmtTime (juce::jmax (0.0, s.lengthSec - juce::jmax (0.0, s.positionSec))) + "   ends: "
-                        + endModeToString (s.endMode).toUpperCase(),
-                    times, juce::Justification::centredRight);
+        if (showTempo)
+        {
+            g.drawText (fmtTime (juce::jmax (0.0, s.positionSec)) + " / " + fmtTime (s.lengthSec), times, juce::Justification::centredLeft);
+            g.drawText ("-" + fmtTime (juce::jmax (0.0, s.lengthSec - juce::jmax (0.0, s.positionSec))) + "   ends: "
+                            + endModeToString (s.endMode).toUpperCase(),
+                        times, juce::Justification::centredRight);
+        }
 
         // ---- vamp banner ----
         if (s.phase == P::Vamping)
@@ -244,7 +337,14 @@ public:
         g.setColour (text);
         g.drawText (s.nextName.isNotEmpty() ? s.nextName : juce::String ("-"), nx, juce::Justification::centredLeft);
 
-        // ---- problems ----
+        // ---- hint + problems ----
+        if (s.phase == P::Cued)
+        {
+            g.setFont (font (13.0f));
+            g.setColour (dim.withAlpha (0.7f));
+            g.drawText ("double-click the name, BPM or time signature to change it",
+                        area.removeFromTop (20.0f), juce::Justification::centredLeft);
+        }
         if (! problems.isEmpty())
         {
             g.setFont (font (14.0f));
@@ -254,10 +354,13 @@ public:
                 g.drawText (problems[i], pr.removeFromTop (18.0f), juce::Justification::centredLeft);
         }
     }
+
+private:
+    juce::Rectangle<float> nameArea, bpmArea, sigArea;
 };
 
 //==============================================================================
-// Settings window
+// Settings pages
 //==============================================================================
 class LearnRow : public juce::Component
 {
@@ -300,7 +403,8 @@ class ControllerPage : public juce::Component, private juce::Timer
 public:
     explicit ControllerPage (LiveComponent& o) : owner (o)
     {
-        info.setText ("Pick an action, hit Learn, then press the button on the drummer's controller. "
+        info.setText ("The playback controller is whatever runs the show: a foot controller, pads, a keyboard. "
+                      "Hit Learn next to an action, then press the button on the controller.\n"
                       "Keys: Space = play/stop, Enter = play, Esc = stop, arrows = prev/next, C = continue, F11 = full screen.",
                       juce::dontSendNotification);
         info.setJustificationType (juce::Justification::topLeft);
@@ -312,7 +416,7 @@ public:
     void resized() override
     {
         auto r = getLocalBounds().reduced (12);
-        info.setBounds (r.removeFromTop (50));
+        info.setBounds (r.removeFromTop (70));
         for (auto* row : rows)
             row->setBounds (r.removeFromTop (34));
     }
@@ -328,53 +432,164 @@ class AudioPage : public juce::Component
 {
 public:
     explicit AudioPage (LiveComponent& o)
-        : owner (o), selector (o.getDeviceManager(), 0, 0, 2, 64, true, false, false, false)
+        : selector (o.getDeviceManager(), 0, 0, 2, 64, true, false, false, false)
     {
         addAndMakeVisible (selector);
-        midiOutLabel.setText ("MIDI out (Kemper, switchers, lights):", juce::dontSendNotification);
-        addAndMakeVisible (midiOutLabel);
-        addAndMakeVisible (midiOutBox);
+    }
+    void resized() override { selector.setBounds (getLocalBounds().reduced (8)); }
 
-        devices = juce::MidiOutput::getAvailableDevices();
-        midiOutBox.addItem ("(none)", 1);
-        int selected = 1;
-        for (int i = 0; i < devices.size(); ++i)
+private:
+    juce::AudioDeviceSelectorComponent selector;
+};
+
+class MidiOutPage : public juce::Component
+{
+public:
+    explicit MidiOutPage (LiveComponent& o) : owner (o)
+    {
+        names = LiveComponent::midiOutputNames();
+        info.setText ("Main MIDI out gets anything a channel isn't routed for. Route channels to their own devices below "
+                      "(Kemper on 1, switcher on 2, lights on 10...). A song can override any channel in its editor.",
+                      juce::dontSendNotification);
+        info.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (info);
+        mainLabel.setText ("Main MIDI out", juce::dontSendNotification);
+        addAndMakeVisible (mainLabel);
+        fill (mainBox, owner.getMidiSink().getMainOutput(), "(none)");
+        mainBox.onChange = [this] { apply(); };
+        addAndMakeVisible (mainBox);
+
+        const auto& routes = owner.getMidiSink().getDefaultRoutes();
+        for (int ch = 0; ch < 16; ++ch)
         {
-            midiOutBox.addItem (devices[i].name, i + 2);
-            if (devices[i].name == owner.getMidiSink().getOutputName())
-                selected = i + 2;
+            auto* l = labels.add (new juce::Label ({}, "Ch " + juce::String (ch + 1)));
+            addAndMakeVisible (l);
+            auto* b = boxes.add (new juce::ComboBox());
+            fill (*b, routes[(size_t) ch], "(main out)");
+            b->onChange = [this] { apply(); };
+            addAndMakeVisible (b);
         }
-        midiOutBox.setSelectedId (selected, juce::dontSendNotification);
-        midiOutBox.onChange = [this]
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (12);
+        info.setBounds (r.removeFromTop (54));
+        auto m = r.removeFromTop (32);
+        mainLabel.setBounds (m.removeFromLeft (120));
+        mainBox.setBounds (m.removeFromLeft (300).reduced (0, 2));
+        r.removeFromTop (10);
+        const int colW = r.getWidth() / 2;
+        for (int ch = 0; ch < 16; ++ch)
         {
-            const int idx = midiOutBox.getSelectedId() - 2;
-            if (idx >= 0 && idx < devices.size())
-            {
-                owner.getMidiSink().setOutput (juce::MidiOutput::openDevice (devices[idx].identifier));
-                owner.saveMidiOutChoice (devices[idx].identifier);
-            }
-            else
-            {
-                owner.getMidiSink().setOutput (nullptr);
-                owner.saveMidiOutChoice ({});
-            }
+            const int col = ch / 8, rowI = ch % 8;
+            juce::Rectangle<int> cell (r.getX() + col * colW, r.getY() + rowI * 32, colW - 10, 30);
+            labels[ch]->setBounds (cell.removeFromLeft (50));
+            boxes[ch]->setBounds (cell.reduced (0, 2));
+        }
+    }
+
+private:
+    void fill (juce::ComboBox& b, const juce::String& current, const juce::String& noneText)
+    {
+        b.addItem (noneText, 1);
+        int sel = 1;
+        for (int i = 0; i < names.size(); ++i)
+        {
+            b.addItem (names[i], i + 2);
+            if (names[i] == current) sel = i + 2;
+        }
+        if (current.isNotEmpty() && sel == 1)
+        {
+            b.addItem (current + " (not connected)", 999);
+            sel = 999;
+        }
+        b.setSelectedId (sel, juce::dontSendNotification);
+    }
+    juce::String read (const juce::ComboBox& b) const
+    {
+        const int id = b.getSelectedId();
+        if (id >= 2 && id < 999) return names[id - 2];
+        if (id == 999) return b.getText().upToLastOccurrenceOf (" (not connected)", false, false);
+        return {};
+    }
+    void apply()
+    {
+        auto& s = owner.getSettings();
+        s.setValue ("midiMain", read (mainBox));
+        for (int ch = 0; ch < 16; ++ch)
+            s.setValue ("midiRoute" + juce::String (ch + 1), read (*boxes[ch]));
+        owner.midiSettingsChanged();
+    }
+
+    LiveComponent& owner;
+    juce::StringArray names;
+    juce::Label info, mainLabel;
+    juce::ComboBox mainBox;
+    juce::OwnedArray<juce::Label> labels;
+    juce::OwnedArray<juce::ComboBox> boxes;
+};
+
+class DefaultsPage : public juce::Component
+{
+public:
+    explicit DefaultsPage (LiveComponent& o) : owner (o)
+    {
+        auto& s = owner.getSettings();
+        info.setText ("Songs use these unless their own editor says otherwise. Outputs are 1-based, like the mixer: "
+                      "\"17\" or \"17-18\".", juce::dontSendNotification);
+        info.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (info);
+        for (auto* l : { &clickLabel, &cueLabel, &libLabel }) addAndMakeVisible (l);
+        clickLabel.setText ("Click output", juce::dontSendNotification);
+        cueLabel.setText ("Cue output", juce::dontSendNotification);
+        libLabel.setText ("Song library", juce::dontSendNotification);
+        clickOut.setText (s.getValue ("defaultClickOut", "17"), juce::dontSendNotification);
+        cueOut.setText (s.getValue ("defaultCueOut", ""), juce::dontSendNotification);
+        cueOut.setTextToShowWhenEmpty ("same as click", dim);
+        clickOut.onTextChange = cueOut.onTextChange = [this]
+        {
+            owner.getSettings().setValue ("defaultClickOut", clickOut.getText().trim());
+            owner.getSettings().setValue ("defaultCueOut", cueOut.getText().trim());
+            owner.defaultsChanged();
+        };
+        addAndMakeVisible (clickOut);
+        addAndMakeVisible (cueOut);
+        libPath.setText (owner.getLibraryDir().getFullPathName(), juce::dontSendNotification);
+        libPath.setColour (juce::Label::textColourId, dim);
+        addAndMakeVisible (libPath);
+        addAndMakeVisible (libBtn);
+        libBtn.onClick = [this]
+        {
+            chooser = std::make_unique<juce::FileChooser> ("Song library folder", owner.getLibraryDir());
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                                  [this] (const juce::FileChooser& fc)
+                                  {
+                                      if (! fc.getResult().isDirectory()) return;
+                                      owner.setLibraryDir (fc.getResult());
+                                      libPath.setText (fc.getResult().getFullPathName(), juce::dontSendNotification);
+                                  });
         };
     }
     void resized() override
     {
-        auto r = getLocalBounds().reduced (8);
-        auto bottom = r.removeFromBottom (36);
-        midiOutLabel.setBounds (bottom.removeFromLeft (280));
-        midiOutBox.setBounds (bottom.reduced (2));
-        selector.setBounds (r);
+        auto r = getLocalBounds().reduced (12);
+        info.setBounds (r.removeFromTop (44));
+        auto a = r.removeFromTop (34);
+        clickLabel.setBounds (a.removeFromLeft (120)); clickOut.setBounds (a.removeFromLeft (100).reduced (0, 3));
+        auto b = r.removeFromTop (34);
+        cueLabel.setBounds (b.removeFromLeft (120)); cueOut.setBounds (b.removeFromLeft (100).reduced (0, 3));
+        r.removeFromTop (12);
+        auto c = r.removeFromTop (34);
+        libLabel.setBounds (c.removeFromLeft (120)); libBtn.setBounds (c.removeFromLeft (100).reduced (0, 3));
+        libPath.setBounds (r.removeFromTop (30));
     }
 
 private:
     LiveComponent& owner;
-    juce::AudioDeviceSelectorComponent selector;
-    juce::Label midiOutLabel;
-    juce::ComboBox midiOutBox;
-    juce::Array<juce::MidiDeviceInfo> devices;
+    juce::Label info, clickLabel, cueLabel, libLabel, libPath;
+    juce::TextEditor clickOut, cueOut;
+    juce::TextButton libBtn { "Choose..." };
+    std::unique_ptr<juce::FileChooser> chooser;
 };
 
 class SettingsPanel : public juce::TabbedComponent
@@ -382,15 +597,25 @@ class SettingsPanel : public juce::TabbedComponent
 public:
     explicit SettingsPanel (LiveComponent& o) : juce::TabbedComponent (juce::TabbedButtonBar::TabsAtTop)
     {
-        addTab ("Audio / MIDI", panel, new AudioPage (o), true);
-        addTab ("Drummer controller", panel, new ControllerPage (o), true);
-        setSize (640, 600);
+        addTab ("Audio", panel, new AudioPage (o), true);
+        addTab ("MIDI out", panel, new MidiOutPage (o), true);
+        addTab ("Playback controller", panel, new ControllerPage (o), true);
+        addTab ("Defaults", panel, new DefaultsPage (o), true);
+        setSize (680, 620);
     }
 };
 
 //==============================================================================
 // LiveComponent
 //==============================================================================
+juce::StringArray LiveComponent::midiOutputNames()
+{
+    juce::StringArray n;
+    for (auto& d : juce::MidiOutput::getAvailableDevices())
+        n.add (d.name);
+    return n;
+}
+
 LiveComponent::LiveComponent()
 {
     juce::PropertiesFile::Options opts;
@@ -399,12 +624,12 @@ LiveComponent::LiveComponent()
     opts.osxLibrarySubFolder = "Application Support";
     opts.folderName = "ShedLive";
     props.setStorageParameters (opts);
-    auto* settings = props.getUserSettings();
+    auto& settings = getSettings();
 
     formats.registerBasicFormats();
 
     // audio: ask for up to 64 outs, restore the last device
-    auto state = settings->getXmlValue ("audioState");
+    auto state = settings.getXmlValue ("audioState");
     deviceManager.initialise (0, 64, state.get(), true);
     deviceManager.addChangeListener (this);
 
@@ -413,26 +638,38 @@ LiveComponent::LiveComponent()
         deviceManager.setMidiInputDeviceEnabled (d.identifier, true);
     deviceManager.addMidiInputDeviceCallback ({}, this);
 
-    // MIDI out
-    auto outId = settings->getValue ("midiOut");
-    if (outId.isNotEmpty())
+    // MIDI out (v0.1 stored a device identifier under "midiOut")
+    auto mainOut = settings.getValue ("midiMain");
+    if (mainOut.isEmpty() && settings.getValue ("midiOut").isNotEmpty())
         for (auto& d : juce::MidiOutput::getAvailableDevices())
-            if (d.identifier == outId)
-                midiSink.setOutput (juce::MidiOutput::openDevice (d.identifier));
+            if (d.identifier == settings.getValue ("midiOut"))
+                mainOut = d.name;
+    midiSink.setMainOutput (mainOut);
+    std::array<juce::String, 16> routes;
+    for (int ch = 0; ch < 16; ++ch)
+        routes[(size_t) ch] = settings.getValue ("midiRoute" + juce::String (ch + 1));
+    midiSink.setDefaultRoutes (routes);
     engine.setMidiSink (&midiSink);
 
     for (int i = 0; i < (int) Action::Count; ++i)
-        bindings[(size_t) i] = MidiBinding::fromString (settings->getValue ("bind" + juce::String (i)));
+        bindings[(size_t) i] = MidiBinding::fromString (settings.getValue ("bind" + juce::String (i)));
 
     show = std::make_unique<ShowController> (engine, formats);
     show->onChange = [this] { refreshList(); };
+    {
+        LoadDefaults d;
+        d.clickOuts = outsFromString (settings.getValue ("defaultClickOut", "17"));
+        d.cueOuts = outsFromString (settings.getValue ("defaultCueOut", ""));
+        show->setDefaults (d);
+    }
 
     // ---- UI ----
     display = std::make_unique<ShowDisplay>();
+    display->onEditField = [this] (int f) { editCurrentField (f); };
     addAndMakeVisible (*display);
 
-    for (auto* b : { &openSetBtn, &newSetBtn, &openSongBtn, &fromWavsBtn, &saveSetBtn, &settingsBtn,
-                     &upBtn, &downBtn, &removeBtn, &addSongBtn, &addInterludeBtn,
+    for (auto* b : { &openSetBtn, &newSetBtn, &importBtn, &saveSetBtn, &settingsBtn,
+                     &editBtn, &removeBtn, &addSongBtn, &addInterludeBtn,
                      &prevBtn, &stopBtn, &playBtn, &continueBtn, &nextBtn })
     {
         b->setWantsKeyboardFocus (false);
@@ -440,12 +677,10 @@ LiveComponent::LiveComponent()
     }
     openSetBtn.onClick = [this] { chooseOpenSet(); };
     newSetBtn.onClick = [this] { chooseNewSet(); };
-    openSongBtn.onClick = [this] { chooseOpenSong(); };
-    fromWavsBtn.onClick = [this] { chooseSongFromWavs(); };
+    importBtn.onClick = [this] { chooseImportSong(); };
     saveSetBtn.onClick = [this] { saveSet(); };
     settingsBtn.onClick = [this] { showSettings(); };
-    upBtn.onClick = [this] { moveItem (-1); };
-    downBtn.onClick = [this] { moveItem (1); };
+    editBtn.onClick = [this] { editSong (show->getStatus().cursor); };
     removeBtn.onClick = [this] { removeItem(); };
     addSongBtn.onClick = [this] { chooseAddSong(); };
     addInterludeBtn.onClick = [this] { chooseAddInterlude(); };
@@ -464,16 +699,18 @@ LiveComponent::LiveComponent()
     deviceLabel.setJustificationType (juce::Justification::centredRight);
     addAndMakeVisible (deviceLabel);
 
+    dropHint.setText ("drag to reorder - drop song folders, stems or audio here - double-click to rename",
+                      juce::dontSendNotification);
+    dropHint.setColour (juce::Label::textColourId, dim.withAlpha (0.7f));
+    dropHint.setFont (font (12.0f));
+    addAndMakeVisible (dropHint);
+
     setList.setRowHeight (40);
     setList.setColour (juce::ListBox::backgroundColourId, panel);
     setList.setWantsKeyboardFocus (false);
     addAndMakeVisible (setList);
 
-    endBox.addItem ("Song default", 1);
-    endBox.addItem ("Stop", 2);
-    endBox.addItem ("Segue", 3);
-    endBox.addItem ("Gap", 4);
-    endBox.addItem ("Vamp", 5);
+    endBox.addItemList ({ "Song default", "Stop", "Segue", "Gap", "Vamp" }, 1);
     endBox.setWantsKeyboardFocus (false);
     endBox.onChange = [this]
     {
@@ -489,6 +726,7 @@ LiveComponent::LiveComponent()
         if (id == 4) it.end = EndMode::Gap;
         if (id == 5) it.end = EndMode::Vamp;
         show->setEdited();
+        saveSet (true);
     };
     addAndMakeVisible (endBox);
     addAndMakeVisible (endLabel);
@@ -499,8 +737,8 @@ LiveComponent::LiveComponent()
     deviceManager.addAudioCallback (this);
     changeListenerCallback (&deviceManager);
 
-    // straight back into the last set - so a box that boots into Shed Live is ready to go
-    auto last = juce::File (settings->getValue ("lastSet"));
+    // straight back into the last set, so a box that boots into Shed Live is ready to go
+    auto last = juce::File (settings.getValue ("lastSet"));
     if (last.existsAsFile())
         openSet (last);
 
@@ -544,16 +782,70 @@ void LiveComponent::audioDeviceAboutToStart (juce::AudioIODevice* device)
 
 void LiveComponent::changeListenerCallback (juce::ChangeBroadcaster*)
 {
+    juce::String midi = midiSink.getMainOutput().isNotEmpty() ? midiSink.getMainOutput() : juce::String ("none");
     if (auto* d = deviceManager.getCurrentAudioDevice())
-        deviceLabel.setText (d->getName() + "  |  " + juce::String (d->getActiveOutputChannels().countNumberOfSetBits())
-                                 + " outs @ " + juce::String ((int) d->getCurrentSampleRate()) + " Hz  |  MIDI out: "
-                                 + midiSink.getOutputName(),
+        deviceLabel.setText (d->getTypeName() + ": " + d->getName() + "  |  " + juce::String (d->getActiveOutputChannels().countNumberOfSetBits())
+                                 + " outs @ " + juce::String ((int) d->getCurrentSampleRate()) + " Hz  |  MIDI: " + midi,
                              juce::dontSendNotification);
     else
         deviceLabel.setText ("No audio device - open Settings", juce::dontSendNotification);
 
     if (auto xml = deviceManager.createStateXml())
-        props.getUserSettings()->setValue ("audioState", xml.get());
+        getSettings().setValue ("audioState", xml.get());
+}
+
+void LiveComponent::midiSettingsChanged()
+{
+    auto& s = getSettings();
+    midiSink.setMainOutput (s.getValue ("midiMain"));
+    std::array<juce::String, 16> routes;
+    for (int ch = 0; ch < 16; ++ch)
+        routes[(size_t) ch] = s.getValue ("midiRoute" + juce::String (ch + 1));
+    midiSink.setDefaultRoutes (routes);
+    changeListenerCallback (&deviceManager);
+}
+
+void LiveComponent::defaultsChanged()
+{
+    LoadDefaults d;
+    d.clickOuts = outsFromString (getSettings().getValue ("defaultClickOut", "17"));
+    d.cueOuts = outsFromString (getSettings().getValue ("defaultCueOut", ""));
+    show->setDefaults (d);
+    if (! engine.isPlaying())
+        show->reloadAll();
+}
+
+juce::File LiveComponent::getLibraryDir() const
+{
+    auto p = const_cast<LiveComponent*> (this)->getSettings().getValue ("libraryDir");
+    if (p.isNotEmpty() && juce::File::isAbsolutePath (p))
+        return juce::File (p);
+    // no library chosen yet: a "Songs" folder next to the open set
+    auto set = show != nullptr ? show->getSet().file : juce::File();
+    if (set != juce::File())
+    {
+        for (auto* n : { "Songs", "songs" })
+            if (set.getSiblingFile (n).isDirectory())
+                return set.getSiblingFile (n);
+        return set.getSiblingFile ("Songs");
+    }
+    return {};
+}
+
+void LiveComponent::setLibraryDir (const juce::File& d)
+{
+    getSettings().setValue ("libraryDir", d.getFullPathName());
+}
+
+void LiveComponent::openRouteDevices()
+{
+    // make sure any device a loaded song routes to is open
+    if (auto* d = show->getCurrentSongDef())
+    {
+        juce::StringArray names;
+        for (auto& r : d->midiRoutes) names.add (r);
+        midiSink.ensureOpen (names);
+    }
 }
 
 void LiveComponent::handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage& m)
@@ -593,17 +885,10 @@ void LiveComponent::setBinding (Action a, MidiBinding b)
             if (bindings[(size_t) i].toString() == b.toString())
             {
                 bindings[(size_t) i] = {};
-                props.getUserSettings()->setValue ("bind" + juce::String (i), juce::String());
+                getSettings().setValue ("bind" + juce::String (i), juce::String());
             }
     bindings[(size_t) a] = b;
-    props.getUserSettings()->setValue ("bind" + juce::String ((int) a), b.type == MidiBinding::None ? juce::String() : b.toString());
-    if (onBindingsChanged) onBindingsChanged();
-}
-
-void LiveComponent::saveMidiOutChoice (const juce::String& id)
-{
-    props.getUserSettings()->setValue ("midiOut", id);
-    changeListenerCallback (&deviceManager);
+    getSettings().setValue ("bind" + juce::String ((int) a), b.type == MidiBinding::None ? juce::String() : b.toString());
 }
 
 //==============================================================================
@@ -641,12 +926,11 @@ void LiveComponent::timerCallback()
     auto st = show->getStatus();
     display->status = st;
     display->problems = problems;
-    display->playing = engine.isPlaying();
     display->repaint();
 
     const bool playing = engine.isPlaying();
-    for (auto* b : { &upBtn, &downBtn, &removeBtn, &addSongBtn, &addInterludeBtn, &openSetBtn, &newSetBtn,
-                     &openSongBtn, &fromWavsBtn, &prevBtn, &nextBtn })
+    for (auto* b : { &editBtn, &removeBtn, &addSongBtn, &addInterludeBtn, &openSetBtn, &newSetBtn,
+                     &importBtn, &prevBtn, &nextBtn })
         b->setEnabled (! playing);
     endBox.setEnabled (! playing);
     continueBtn.setEnabled (playing);
@@ -677,10 +961,8 @@ void LiveComponent::resized()
     auto r = getLocalBounds().reduced (8);
 
     auto bar = r.removeFromTop (34);
-    for (auto* b : { &openSetBtn, &newSetBtn, &openSongBtn, &fromWavsBtn, &saveSetBtn, &settingsBtn })
-    {
-        b->setBounds (bar.removeFromLeft (b == &fromWavsBtn ? 130 : 96).reduced (2, 0));
-    }
+    for (auto* b : { &openSetBtn, &newSetBtn, &importBtn, &saveSetBtn, &settingsBtn })
+        b->setBounds (bar.removeFromLeft (b == &importBtn ? 116 : 96).reduced (2, 0));
     deviceLabel.setBounds (bar.reduced (6, 0));
     r.removeFromTop (8);
 
@@ -690,7 +972,7 @@ void LiveComponent::resized()
         b->setBounds (transport.removeFromLeft (w).reduced (4, 0));
     r.removeFromBottom (8);
 
-    auto left = r.removeFromLeft (juce::jlimit (240, 420, getWidth() / 3));
+    auto left = r.removeFromLeft (juce::jlimit (260, 440, getWidth() / 3));
     r.removeFromLeft (8);
 
     auto edit2 = left.removeFromBottom (30);
@@ -698,10 +980,11 @@ void LiveComponent::resized()
     endBox.setBounds (edit2.reduced (2, 0));
     left.removeFromBottom (4);
     auto edit1 = left.removeFromBottom (30);
-    const int ew = edit1.getWidth() / 5;
-    for (auto* b : { &upBtn, &downBtn, &removeBtn, &addSongBtn, &addInterludeBtn })
+    const int ew = edit1.getWidth() / 4;
+    for (auto* b : { &editBtn, &removeBtn, &addSongBtn, &addInterludeBtn })
         b->setBounds (edit1.removeFromLeft (ew).reduced (2, 0));
-    left.removeFromBottom (6);
+    left.removeFromBottom (2);
+    dropHint.setBounds (left.removeFromBottom (18));
     setList.setBounds (left);
 
     display->setBounds (r);
@@ -730,6 +1013,16 @@ void LiveComponent::paintListBoxItem (int row, juce::Graphics& g, int w, int h, 
         g.setColour (engine.isPlaying() ? green : accent);
         g.fillRect (0, 0, 4, h);
     }
+    if (dropIndicator == row)
+    {
+        g.setColour (cyan);
+        g.fillRect (0, 0, w, 3);
+    }
+    if (dropIndicator == (int) items.size() && row == (int) items.size() - 1)
+    {
+        g.setColour (cyan);
+        g.fillRect (0, h - 3, w, 3);
+    }
 
     const bool interlude = it.type == SetItem::Type::Interlude;
     g.setColour (dim);
@@ -749,10 +1042,148 @@ void LiveComponent::paintListBoxItem (int row, juce::Graphics& g, int w, int h, 
     }
 }
 
-void LiveComponent::listBoxItemClicked (int row, const juce::MouseEvent&)
+void LiveComponent::listBoxItemClicked (int row, const juce::MouseEvent& e)
+{
+    if (engine.isPlaying())
+        return;
+    show->select (row);
+
+    if (e.mods.isPopupMenu())
+    {
+        juce::PopupMenu m;
+        const bool isSong = row < getNumRows() && show->getSet().items[(size_t) row].type == SetItem::Type::Song;
+        if (isSong) m.addItem (1, "Edit song...");
+        m.addItem (2, "Rename...");
+        m.addSeparator();
+        m.addItem (3, "Remove from set");
+        juce::Component::SafePointer<LiveComponent> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options(), [safe, row] (int r)
+        {
+            if (safe == nullptr) return;
+            if (r == 1) safe->editSong (row);
+            if (r == 2) safe->renameItem (row);
+            if (r == 3) safe->removeItem();
+        });
+    }
+}
+
+void LiveComponent::listBoxItemDoubleClicked (int row, const juce::MouseEvent&)
 {
     if (! engine.isPlaying())
-        show->select (row);
+        renameItem (row);
+}
+
+juce::var LiveComponent::getDragSourceDescription (const juce::SparseSet<int>& rows)
+{
+    if (engine.isPlaying() || rows.isEmpty())
+        return {};
+    return rowDragPrefix + juce::String (rows[0]);
+}
+
+int LiveComponent::insertionIndexAt (juce::Point<int> posInThis)
+{
+    auto p = setList.getLocalPoint (this, posInThis);
+    const int idx = setList.getInsertionIndexForPosition (p.x, p.y);
+    return idx < 0 ? getNumRows() : juce::jlimit (0, getNumRows(), idx);
+}
+
+bool LiveComponent::isInterestedInDragSource (const SourceDetails& d)
+{
+    return d.description.toString().startsWith (rowDragPrefix);
+}
+
+void LiveComponent::itemDropped (const SourceDetails& d)
+{
+    dropIndicator = -1;
+    if (! canEdit()) return;
+    const int from = d.description.toString().fromFirstOccurrenceOf (rowDragPrefix, false, false).getIntValue();
+    int to = insertionIndexAt (d.localPosition);
+    auto& items = show->getSet().items;
+    if (from < 0 || from >= (int) items.size()) return;
+    auto item = items[(size_t) from];
+    items.erase (items.begin() + from);
+    if (to > from) --to;
+    to = juce::jlimit (0, (int) items.size(), to);
+    items.insert (items.begin() + to, item);
+    show->select (to);
+    show->setEdited();
+    saveSet (true);
+}
+
+void LiveComponent::itemDragMove (const SourceDetails& d)
+{
+    dropIndicator = insertionIndexAt (d.localPosition);
+    setList.repaint();
+}
+
+void LiveComponent::itemDragExit (const SourceDetails&)
+{
+    dropIndicator = -1;
+    setList.repaint();
+}
+
+void LiveComponent::fileDragMove (const juce::StringArray&, int x, int y)
+{
+    dropIndicator = insertionIndexAt ({ x, y });
+    setList.repaint();
+}
+
+void LiveComponent::fileDragExit (const juce::StringArray&)
+{
+    dropIndicator = -1;
+    setList.repaint();
+}
+
+bool LiveComponent::isInterestedInFileDrag (const juce::StringArray&)
+{
+    return ! engine.isPlaying();
+}
+
+void LiveComponent::filesDropped (const juce::StringArray& paths, int x, int y)
+{
+    dropIndicator = -1;
+    setList.repaint();
+    if (! canEdit()) return;
+    int at = insertionIndexAt ({ x, y });
+
+    juce::Array<juce::File> looseAudio;
+    for (auto& p : paths)
+    {
+        juce::File f (p);
+        if (f.hasFileExtension ("json") && ! f.isDirectory())
+        {
+            SetDef probe; juce::String err;
+            if (probe.load (f, err) && ! probe.items.empty()) { openSet (f); return; }
+        }
+        if (f.isDirectory())
+        {
+            if (show->getSet().file == juce::File()) { addProblems ({ "Make or open a set first (New Set)" }); return; }
+            if (SongDef::isSongFolder (f)) addSongFolderToSet (f, at++);
+            else importSong (f, {}, at++);
+        }
+        else if (formats.findFormatForFileExtension (f.getFileExtension()) != nullptr)
+            looseAudio.add (f);
+    }
+
+    if (looseAudio.isEmpty()) return;
+    if (show->getSet().file == juce::File()) { addProblems ({ "Make or open a set first (New Set)" }); return; }
+    if (looseAudio.size() == 1)
+    {
+        // one audio file: interlude or a full mix? ask
+        auto f = looseAudio[0];
+        juce::PopupMenu m;
+        m.addItem (1, "Add " + f.getFileName() + " as an interlude (loops between songs)");
+        m.addItem (2, "Import " + f.getFileName() + " as a song (full mix)");
+        juce::Component::SafePointer<LiveComponent> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options(), [safe, f, at] (int r)
+        {
+            if (safe == nullptr) return;
+            if (r == 1) safe->addInterludeToSet (f, at);
+            if (r == 2) safe->importSong (f.getParentDirectory(), { f }, at);
+        });
+    }
+    else
+        importSong (looseAudio[0].getParentDirectory(), looseAudio, at);  // several files = the stems of one song
 }
 
 void LiveComponent::refreshList()
@@ -764,13 +1195,16 @@ void LiveComponent::refreshList()
     if (c >= 0 && c < getNumRows())
         setList.scrollToEnsureRowIsOnscreen (c);
     refreshEditControls();
+    openRouteDevices();
 }
 
 void LiveComponent::refreshEditControls()
 {
     auto& items = show->getSet().items;
     const int c = show->getStatus().cursor;
-    if (c < 0 || c >= (int) items.size() || items[(size_t) c].type != SetItem::Type::Song)
+    const bool song = c >= 0 && c < (int) items.size() && items[(size_t) c].type == SetItem::Type::Song;
+    editBtn.setEnabled (song && ! engine.isPlaying());
+    if (! song)
     {
         endBox.setSelectedId (0, juce::dontSendNotification);
         return;
@@ -782,9 +1216,196 @@ void LiveComponent::refreshEditControls()
     endBox.setSelectedId (id, juce::dontSendNotification);
 }
 
-bool LiveComponent::canEdit()
+bool LiveComponent::canEdit (bool complain)
 {
-    return ! engine.isPlaying();
+    if (engine.isPlaying())
+    {
+        if (complain) addProblems ({ "Stop playback to edit" });
+        return false;
+    }
+    return true;
+}
+
+//==============================================================================
+// Editing songs
+//==============================================================================
+void LiveComponent::askText (const juce::String& title, const juce::String& message, const juce::String& value,
+                             std::function<void (juce::String)> onOk)
+{
+    auto* w = new juce::AlertWindow (title, message, juce::MessageBoxIconType::NoIcon, this);
+    w->addTextEditor ("v", value);
+    w->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    if (auto* te = w->getTextEditor ("v"))
+        te->setSelectAllWhenFocused (true);
+    w->enterModalState (true, juce::ModalCallbackFunction::create ([w, onOk] (int r)
+    {
+        if (r == 1 && onOk)
+            onOk (w->getTextEditorContents ("v"));
+    }), true);
+}
+
+bool LiveComponent::modifySongAt (int row, const std::function<bool (SongDef&)>& change)
+{
+    auto& set = show->getSet();
+    if (row < 0 || row >= (int) set.items.size() || set.items[(size_t) row].type != SetItem::Type::Song)
+        return false;
+    SongDef d;
+    juce::String err;
+    if (! d.load (set.resolve (set.items[(size_t) row]), err)) { addProblems ({ err }); return false; }
+    if (! change (d)) return false;
+    if (! d.save (err)) { addProblems ({ err }); return false; }
+    set.items[(size_t) row].displayName = d.name;
+    show->setEdited();
+    return true;
+}
+
+void LiveComponent::editCurrentField (int field)
+{
+    if (! canEdit()) return;
+    const int row = show->getStatus().cursor;
+    const auto* cur = show->getCurrentSongDef();
+    if (cur == nullptr) return;
+
+    if (field == 0)
+    {
+        renameItem (row);
+        return;
+    }
+
+    const auto seg = cur->tempo.front();
+    if (cur->tempo.size() > 1)
+        addProblems ({ cur->name + " has tempo changes: this edits the first one. Use Edit Song for the rest." });
+
+    if (field == 1)
+    {
+        askText ("Tempo", "BPM for " + cur->name + " (counted the way you feel it)", bpmText (seg.bpm),
+                 [this, row] (juce::String v)
+                 {
+                     const double bpm = v.getDoubleValue();
+                     if (bpm < 10 || bpm > 999) { addProblems ({ "That's not a tempo: " + v }); return; }
+                     modifySongAt (row, [bpm] (SongDef& d) { d.tempo.front().bpm = bpm; return true; });
+                 });
+    }
+    else
+    {
+        askText ("Time signature", "Time signature for " + cur->name + ", e.g. 4/4, 3/4, 6/8, 7/8",
+                 juce::String (seg.num) + "/" + juce::String (seg.den),
+                 [this, row] (juce::String v)
+                 {
+                     const int n = v.upToFirstOccurrenceOf ("/", false, false).getIntValue();
+                     const int dd = v.fromFirstOccurrenceOf ("/", false, false).getIntValue();
+                     if (n < 1 || n > 32 || (dd != 2 && dd != 4 && dd != 8 && dd != 16))
+                     {
+                         addProblems ({ "That's not a time signature: " + v });
+                         return;
+                     }
+                     modifySongAt (row, [n, dd] (SongDef& d)
+                     {
+                         auto& t = d.tempo.front();
+                         // keep the same speed of quarter notes when the beat unit changes
+                         const double quarterBpm = t.bpm * pulseQuarters (t.pulse);
+                         t.num = n; t.den = dd;
+                         t.pulse = defaultPulseFor (n, dd);
+                         t.bpm = std::round (quarterBpm / pulseQuarters (t.pulse) * 100.0) / 100.0;
+                         return true;
+                     });
+                 });
+    }
+}
+
+void LiveComponent::renameItem (int row)
+{
+    if (! canEdit()) return;
+    auto& items = show->getSet().items;
+    if (row < 0 || row >= (int) items.size()) return;
+    const auto current = items[(size_t) row].displayName;
+    const bool isSong = items[(size_t) row].type == SetItem::Type::Song;
+    askText ("Rename", isSong ? "Song name (renames the song everywhere it's used)" : "Interlude name", current,
+             [this, row, isSong] (juce::String v)
+             {
+                 v = v.trim();
+                 if (v.isEmpty()) return;
+                 if (isSong)
+                     modifySongAt (row, [v] (SongDef& d) { d.name = v; return true; });
+                 else
+                 {
+                     show->getSet().items[(size_t) row].displayName = v;
+                     show->setEdited();
+                 }
+                 saveSet (true);
+             });
+}
+
+void LiveComponent::editSong (int row)
+{
+    if (! canEdit()) return;
+    auto& set = show->getSet();
+    if (row < 0 || row >= (int) set.items.size() || set.items[(size_t) row].type != SetItem::Type::Song) return;
+    SongDef d;
+    juce::String err;
+    if (! d.load (set.resolve (set.items[(size_t) row]), err)) { addProblems ({ err }); return; }
+
+    auto* ed = new SongEditor (formats, d, false, midiOutputNames());
+    juce::Component::SafePointer<LiveComponent> safe (this);
+    ed->onSaved = [safe, row] (const SongDef& saved)
+    {
+        if (safe == nullptr) return;
+        auto& items = safe->show->getSet().items;
+        if (row < (int) items.size())
+            items[(size_t) row].displayName = saved.name;
+        safe->show->setEdited();
+        safe->saveSet (true);
+    };
+    SongEditor::openWindow (ed, "Edit song - " + d.name);
+}
+
+void LiveComponent::importSong (const juce::File& folder, const juce::Array<juce::File>& onlyFiles, int insertAt)
+{
+    if (! canEdit()) return;
+    SongDef d;
+    if (onlyFiles.isEmpty())
+        d = SongDef::fromWavFolder (folder, [this] (const juce::File& f)
+        {
+            std::unique_ptr<juce::AudioFormatReader> r (formats.createReaderFor (f));
+            return r != nullptr ? (int) r->numChannels : 1;
+        });
+    else
+    {
+        d.folder = folder;
+        d.name = onlyFiles.size() == 1 ? onlyFiles[0].getFileNameWithoutExtension() : folder.getFileName();
+        int out = 0;
+        for (auto& f : onlyFiles)
+        {
+            std::unique_ptr<juce::AudioFormatReader> r (formats.createReaderFor (f));
+            const int ch = r != nullptr ? juce::jlimit (1, 2, (int) r->numChannels) : 1;
+            StemDef s;
+            s.name = f.getFileNameWithoutExtension().replaceCharacter ('_', ' ');
+            s.file = f.getFullPathName();
+            for (int c = 0; c < ch; ++c) s.outs.push_back (out++);
+            d.stems.push_back (s);
+        }
+    }
+    if (d.stems.empty())
+    {
+        addProblems ({ "No audio files (WAV, AIFF, FLAC) in " + folder.getFileName() });
+        return;
+    }
+
+    auto* ed = new SongEditor (formats, d, true, midiOutputNames());
+    juce::Component::SafePointer<LiveComponent> safe (this);
+    ed->getLibraryDir = [safe] { return safe != nullptr ? safe->getLibraryDir() : juce::File(); };
+    ed->onLibraryDirChosen = [safe] (const juce::File& dir) { if (safe != nullptr) safe->setLibraryDir (dir); };
+    ed->onSaved = [safe, insertAt] (const SongDef& saved)
+    {
+        if (safe == nullptr) return;
+        if (safe->show->getSet().file != juce::File())
+            safe->addSongFolderToSet (saved.folder, insertAt);
+        else
+            safe->show->loadSongsAsSet ({ saved.folder }, saved.folder.getParentDirectory().getSiblingFile (saved.name + " (set).json"));
+        safe->refreshList();
+    };
+    SongEditor::openWindow (ed, "Import song - " + folder.getFileName());
 }
 
 //==============================================================================
@@ -795,7 +1416,7 @@ void LiveComponent::openSet (const juce::File& f)
     juce::String err;
     if (show->loadSet (f, err))
     {
-        props.getUserSettings()->setValue ("lastSet", f.getFullPathName());
+        getSettings().setValue ("lastSet", f.getFullPathName());
         problems.clear();
         addProblems (show->takeProblems());
     }
@@ -817,7 +1438,7 @@ void LiveComponent::chooseOpenSet()
 
 void LiveComponent::chooseNewSet()
 {
-    chooser = std::make_unique<juce::FileChooser> ("Save the new set as...", juce::File(), "*.json");
+    chooser = std::make_unique<juce::FileChooser> ("Save the new set as... (put it in your show folder)", juce::File(), "*.json");
     chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
                               | juce::FileBrowserComponent::warnAboutOverwriting,
                           [this] (const juce::FileChooser& fc)
@@ -826,82 +1447,60 @@ void LiveComponent::chooseNewSet()
                               if (f == juce::File()) return;
                               if (! f.hasFileExtension ("json")) f = f.withFileExtension ("json");
                               show->loadSongsAsSet ({}, f);
-                              juce::String err;
-                              if (show->getSet().save (err))
-                                  props.getUserSettings()->setValue ("lastSet", f.getFullPathName());
-                              else
-                                  addProblems ({ err });
+                              saveSet (true);
+                              getSettings().setValue ("lastSet", f.getFullPathName());
                               refreshList();
                           });
 }
 
-void LiveComponent::chooseOpenSong()
+void LiveComponent::chooseImportSong()
 {
-    chooser = std::make_unique<juce::FileChooser> ("Open a song folder", juce::File());
-    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+    if (! canEdit()) return;
+    chooser = std::make_unique<juce::FileChooser> ("Import a song: pick its folder of stems (or a full mix)", juce::File(),
+                                                   formats.getWildcardForAllFormats());
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories
+                              | juce::FileBrowserComponent::canSelectFiles,
                           [this] (const juce::FileChooser& fc)
                           {
-                              auto d = fc.getResult();
-                              if (! d.isDirectory()) return;
-                              if (! d.getChildFile (SongDef::fileName).existsAsFile())
+                              auto f = fc.getResult();
+                              const int at = juce::jlimit (0, getNumRows(), show->getStatus().cursor + 1);
+                              if (f.isDirectory())
                               {
-                                  addProblems ({ d.getFileName() + " has no song.json - use 'Song from WAVs' first" });
-                                  return;
+                                  if (SongDef::isSongFolder (f) && show->getSet().file != juce::File())
+                                      addSongFolderToSet (f, at);
+                                  else
+                                      importSong (f, {}, at);
                               }
-                              show->loadSongsAsSet ({ d }, d.getParentDirectory().getChildFile (d.getFileName() + " (set).json"));
-                              refreshList();
+                              else if (f.existsAsFile())
+                                  importSong (f.getParentDirectory(), { f }, at);
                           });
 }
 
-void LiveComponent::chooseSongFromWavs()
-{
-    chooser = std::make_unique<juce::FileChooser> ("Pick a folder of rendered stems", juce::File());
-    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
-                          [this] (const juce::FileChooser& fc)
-                          {
-                              auto d = fc.getResult();
-                              if (! d.isDirectory()) return;
-
-                              juce::String msg;
-                              if (d.getChildFile (SongDef::fileName).existsAsFile())
-                                  msg = "That folder already has a song.json, so I left it alone.";
-                              else
-                              {
-                                  auto def = SongDef::fromWavFolder (d, [this] (const juce::File& f)
-                                  {
-                                      std::unique_ptr<juce::AudioFormatReader> r (formats.createReaderFor (f));
-                                      return r != nullptr ? (int) r->numChannels : 1;
-                                  });
-                                  juce::String err;
-                                  if (! def.save (err))
-                                  {
-                                      addProblems ({ err });
-                                      return;
-                                  }
-                                  msg = "Made song.json with " + juce::String ((int) def.stems.size()) + " stems, click on out "
-                                        + outsToString (def.click.outs)
-                                        + ".\nTempo is set to 120 BPM 4/4 - edit song.json for the real tempo map, markers and end mode.";
-                              }
-
-                              if (show->getSet().file != juce::File())
-                                  addSongFolderToSet (d);
-                              else
-                                  show->loadSongsAsSet ({ d }, d.getParentDirectory().getChildFile (d.getFileName() + " (set).json"));
-                              refreshList();
-                              juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, d.getFileName(), msg);
-                          });
-}
-
-void LiveComponent::addSongFolderToSet (const juce::File& folder)
+void LiveComponent::addSongFolderToSet (const juce::File& folder, int index)
 {
     auto& set = show->getSet();
     SetItem it;
     it.path = relativePathForSet (folder, set.file);
     SongDef d; juce::String err;
     it.displayName = d.load (folder, err) ? d.name : folder.getFileName();
-    const int at = juce::jlimit (0, (int) set.items.size(), show->getStatus().cursor + 1);
-    set.items.insert (set.items.begin() + at, it);
+    index = juce::jlimit (0, (int) set.items.size(), index);
+    set.items.insert (set.items.begin() + index, it);
+    show->select (index);
     show->setEdited();
+    saveSet (true);
+}
+
+void LiveComponent::addInterludeToSet (const juce::File& f, int index)
+{
+    auto& set = show->getSet();
+    SetItem it;
+    it.type = SetItem::Type::Interlude;
+    it.path = relativePathForSet (f, set.file);
+    it.displayName = f.getFileNameWithoutExtension();
+    index = juce::jlimit (0, (int) set.items.size(), index);
+    set.items.insert (set.items.begin() + index, it);
+    show->setEdited();
+    saveSet (true);
 }
 
 void LiveComponent::chooseAddSong()
@@ -912,15 +1511,17 @@ void LiveComponent::chooseAddSong()
         addProblems ({ "Make or open a set first (New Set)" });
         return;
     }
-    chooser = std::make_unique<juce::FileChooser> ("Add a song folder", show->getSet().file.getParentDirectory());
+    chooser = std::make_unique<juce::FileChooser> ("Add a song folder", getLibraryDir());
     chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
                           [this] (const juce::FileChooser& fc)
                           {
                               auto d = fc.getResult();
-                              if (d.isDirectory() && d.getChildFile (SongDef::fileName).existsAsFile())
-                                  addSongFolderToSet (d);
-                              else if (d.isDirectory())
-                                  addProblems ({ d.getFileName() + " has no song.json - use 'Song from WAVs' first" });
+                              if (! d.isDirectory()) return;
+                              const int at = juce::jlimit (0, getNumRows(), show->getStatus().cursor + 1);
+                              if (SongDef::isSongFolder (d))
+                                  addSongFolderToSet (d, at);
+                              else
+                                  importSong (d, {}, at);   // not set up yet: go through the import editor
                           });
 }
 
@@ -937,47 +1538,27 @@ void LiveComponent::chooseAddInterlude()
     chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                           [this] (const juce::FileChooser& fc)
                           {
-                              auto f = fc.getResult();
-                              if (! f.existsAsFile()) return;
-                              auto& set = show->getSet();
-                              SetItem it;
-                              it.type = SetItem::Type::Interlude;
-                              it.path = relativePathForSet (f, set.file);
-                              it.displayName = f.getFileNameWithoutExtension();
-                              const int at = juce::jlimit (0, (int) set.items.size(), show->getStatus().cursor + 1);
-                              set.items.insert (set.items.begin() + at, it);
-                              show->setEdited();
+                              if (fc.getResult().existsAsFile())
+                                  addInterludeToSet (fc.getResult(), show->getStatus().cursor + 1);
                           });
 }
 
-void LiveComponent::saveSet()
+void LiveComponent::saveSet (bool quiet)
 {
     auto& set = show->getSet();
     if (set.file == juce::File())
     {
-        chooseNewSet();
+        if (! quiet) chooseNewSet();
         return;
     }
     juce::String err;
     if (set.save (err))
     {
-        props.getUserSettings()->setValue ("lastSet", set.file.getFullPathName());
-        addProblems ({ "Saved " + set.file.getFileName() });
+        getSettings().setValue ("lastSet", set.file.getFullPathName());
+        if (! quiet) addProblems ({ "Saved " + set.file.getFileName() });
     }
     else
         addProblems ({ err });
-}
-
-void LiveComponent::moveItem (int delta)
-{
-    if (! canEdit()) return;
-    auto& items = show->getSet().items;
-    const int c = show->getStatus().cursor;
-    const int t = c + delta;
-    if (c < 0 || c >= (int) items.size() || t < 0 || t >= (int) items.size()) return;
-    std::swap (items[(size_t) c], items[(size_t) t]);
-    show->select (t);
-    show->setEdited();
 }
 
 void LiveComponent::removeItem()
@@ -990,6 +1571,7 @@ void LiveComponent::removeItem()
     if (! items.empty())
         show->select (juce::jmin (c, (int) items.size() - 1));
     show->setEdited();
+    saveSet (true);
 }
 
 void LiveComponent::showSettings()

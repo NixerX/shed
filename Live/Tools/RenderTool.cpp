@@ -4,6 +4,9 @@
 //       Writes a demo show: two songs (tempo + time-sig changes, markers, a vamp,
 //       MIDI program changes), an interlude and a set.json.
 //
+//   ShedLiveRender analyse <files...> [--bpm N]
+//       Guesses the tempo (unless --bpm is given) and where bar 1 is.
+//
 //   ShedLiveRender render <set.json | song folder> <out.wav> [options]
 //       Plays the show offline like the drummer would and writes every output to one
 //       multichannel WAV, plus a log of transport changes and MIDI.
@@ -17,6 +20,7 @@
 //       --play-at T       press Play at time T (repeatable)
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "../Core/ShowController.h"
+#include "../Core/Analysis.h"
 #include <iostream>
 
 using namespace shedlive;
@@ -57,7 +61,7 @@ static void makeDemo (const juce::File& dir)
 
         // "Beats" stem: an impulse on every beat, so clicks and stems can be checked against each other.
         juce::AudioBuffer<float> beats (1, len); beats.clear();
-        tm.forEachClick (0, len, sr, [&] (juce::int64 p, bool acc) { beats.setSample (0, (int) p, acc ? 1.0f : 0.5f); });
+        tm.forEachClick (0, len, sr, 0, [&] (juce::int64 p, int lvl) { beats.setSample (0, (int) p, lvl == 0 ? 1.0f : 0.5f); });
         writeWav (f.getChildFile ("01_Beats.wav"), beats, sr);
 
         // "Pad": stereo tones, 220 Hz left / 330 Hz right.
@@ -71,7 +75,8 @@ static void makeDemo (const juce::File& dir)
 
         s.stems = { { "Beats", "01_Beats.wav", { 0 }, 0.0f, false },
                     { "Pad", "Pad.wav", { 2, 3 }, -3.0f, false } };
-        s.click.outs = { 16 };   // output 17
+        // click.outs left empty: uses the default click output (--click-out)
+        s.midiRoutes[1] = "Lights";   // channel 2 goes to the lights interface
         s.midiFile = "Song A.mid";
 
         // MIDI: PC 5 at the top (goes out before the count-in), PC 6 at the Verse, CC at the tempo change.
@@ -106,16 +111,17 @@ static void makeDemo (const juce::File& dir)
         SongDef s;
         s.folder = f;
         s.name = "Song B";
-        s.tempo = { { 1, 90.0, 6, 8 } };
+        s.tempo = { { 1, 60.0, 6, 8, Pulse::DottedQuarter } };   // 6/8 felt in two @ 60
+        s.startOffsetSec = 0.5;                                  // stems have a half-second lead-in
         s.countInBars = 1;
         s.markers = { { 1.0, "Body", false, {} } };
         TempoMap tm; tm.set (s.tempo);
+        const auto lead = (int) (0.5 * sr);
         const auto len = (int) std::llround (tm.secondsForBar (5.0) * sr);
-        juce::AudioBuffer<float> beats (1, len); beats.clear();
-        tm.forEachClick (0, len, sr, [&] (juce::int64 p, bool acc) { beats.setSample (0, (int) p, acc ? 1.0f : 0.5f); });
+        juce::AudioBuffer<float> beats (1, len + lead); beats.clear();
+        tm.forEachClick (0, len, sr, 0, [&] (juce::int64 p, int lvl) { beats.setSample (0, (int) p + lead, lvl == 0 ? 1.0f : 0.5f); });
         writeWav (f.getChildFile ("01_Beats.wav"), beats, sr);
         s.stems = { { "Beats", "01_Beats.wav", { 0 }, 0.0f, false } };
-        s.click.outs = { 16 };
         s.end = EndMode::Segue;
         juce::String err;
         s.save (err);
@@ -150,11 +156,16 @@ struct LogSink : MidiSink
 {
     juce::int64* clock = nullptr;
     double sr = 48000;
-    void sendBlock (const juce::MidiBuffer& b, int, double) override
+    void sendBlock (const juce::MidiBuffer& b, int, double, const std::array<juce::String, 16>* routes) override
     {
         for (const auto m : b)
+        {
+            const int ch = m.getMessage().getChannel();
+            auto dest = (routes != nullptr && ch >= 1 && (*routes)[(size_t) ch - 1].isNotEmpty()) ? (*routes)[(size_t) ch - 1]
+                                                                                                    : juce::String ("default");
             out (juce::String::formatted ("%9.4f  MIDI  ", (double) (*clock + m.samplePosition) / sr)
-                 + m.getMessage().getDescription());
+                 + m.getMessage().getDescription() + "  -> " + dest);
+        }
     }
 };
 
@@ -166,7 +177,7 @@ static int render (const juce::StringArray& args)
         return 1;
     }
     double seconds = 60, sr = 48000, autoPlay = 1.0;
-    int outs = 20, block = 256;
+    int outs = 20, block = 256, clickOut = 17;
     std::vector<double> continues, stops, plays;
     for (int i = 3; i + 1 < args.size(); i += 2)
     {
@@ -175,6 +186,7 @@ static int render (const juce::StringArray& args)
         else if (k == "--sr") sr = v;
         else if (k == "--outs") outs = (int) v;
         else if (k == "--block") block = (int) v;
+        else if (k == "--click-out") clickOut = (int) v;
         else if (k == "--auto-play") autoPlay = v;
         else if (k == "--continue-at") continues.push_back (v);
         else if (k == "--stop-at") stops.push_back (v);
@@ -193,6 +205,9 @@ static int render (const juce::StringArray& args)
     int rc = 0;
     {
         ShowController show (engine, fm);
+        LoadDefaults defaults;
+        defaults.clickOuts = { clickOut - 1 };
+        show.setDefaults (defaults);
         auto in = juce::File::getCurrentWorkingDirectory().getChildFile (args[1]);
         juce::String err;
         if (in.isDirectory())
@@ -270,6 +285,22 @@ int main (int argc, char* argv[])
     }
     if (args.size() >= 1 && args[0] == "render")
         return render (args);
+
+    if (args.size() >= 2 && args[0] == "analyse")
+    {
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        juce::Array<juce::File> files;
+        double bpm = 0;
+        for (int i = 1; i < args.size(); ++i)
+        {
+            if (args[i] == "--bpm" && i + 1 < args.size()) { bpm = args[++i].getDoubleValue(); continue; }
+            files.add (juce::File::getCurrentWorkingDirectory().getChildFile (args[i]));
+        }
+        auto a = analyseAudio (fm, files, bpm);
+        out (juce::String::formatted ("ok=%d bpm=%.2f bar1=%.4f s  ", (int) a.ok, a.bpm, a.startOffsetSec) + a.note);
+        return a.ok ? 0 : 2;
+    }
 
     out ("ShedLiveRender demo <dir> | render <set.json|song folder> <out.wav> [--seconds N] [--continue-at T] ...");
     return 1;

@@ -8,6 +8,48 @@ namespace shedlive
 //==============================================================================
 // TempoMap
 //==============================================================================
+double pulseQuarters (Pulse p)
+{
+    switch (p)
+    {
+        case Pulse::Eighth:        return 0.5;
+        case Pulse::DottedQuarter: return 1.5;
+        case Pulse::Half:          return 2.0;
+        case Pulse::Quarter:       break;
+    }
+    return 1.0;
+}
+
+juce::String pulseToString (Pulse p)
+{
+    switch (p)
+    {
+        case Pulse::Eighth:        return "eighth";
+        case Pulse::DottedQuarter: return "dotted-quarter";
+        case Pulse::Half:          return "half";
+        case Pulse::Quarter:       break;
+    }
+    return "quarter";
+}
+
+Pulse pulseFromString (const juce::String& s, Pulse fallback)
+{
+    auto t = s.trim().toLowerCase();
+    if (t == "quarter") return Pulse::Quarter;
+    if (t == "eighth") return Pulse::Eighth;
+    if (t == "dotted-quarter" || t == "dotted quarter") return Pulse::DottedQuarter;
+    if (t == "half") return Pulse::Half;
+    return fallback;
+}
+
+Pulse defaultPulseFor (int num, int den)
+{
+    if (den == 8 && num % 3 == 0 && num > 3) return Pulse::DottedQuarter;
+    if (den == 8 || den == 16) return Pulse::Eighth;
+    if (den == 2) return Pulse::Half;
+    return Pulse::Quarter;
+}
+
 void TempoMap::set (std::vector<TempoSegment> segments)
 {
     std::sort (segments.begin(), segments.end(),
@@ -36,9 +78,11 @@ void TempoMap::set (std::vector<TempoSegment> segments)
     for (auto& s : input)
     {
         Seg g;
-        g.bar = s.bar; g.bpm = s.bpm; g.num = s.num; g.den = s.den;
-        g.beatSec = (60.0 / s.bpm) * (4.0 / s.den);
-        g.barSec = g.beatSec * s.num;
+        g.bar = s.bar; g.bpm = s.bpm; g.num = s.num; g.den = s.den; g.pulse = s.pulse;
+        const double quarterSec = 60.0 / (s.bpm * pulseQuarters (s.pulse));
+        g.pulseSec = quarterSec * pulseQuarters (s.pulse);
+        g.denSec = quarterSec * (4.0 / s.den);
+        g.barSec = g.denSec * s.num;
         g.startSec = segs.empty() ? 0.0
                                   : segs.back().startSec + (s.bar - segs.back().bar) * segs.back().barSec;
         segs.push_back (g);
@@ -69,18 +113,18 @@ BarBeat TempoMap::barBeatAt (double seconds) const
     const double rel = seconds - s.startSec;
     const double barIdx = std::floor (rel / s.barSec + 1e-9);
     const double inBar = rel - barIdx * s.barSec;
-    const double beatF = juce::jmax (0.0, inBar / s.beatSec);
+    const double beatF = juce::jmax (0.0, inBar / s.pulseSec);
+    const int pulsesPerBar = juce::jmax (1, (int) std::ceil (s.barSec / s.pulseSec - 1e-6));
 
     BarBeat b;
     b.bar = s.bar + (int) barIdx;
-    b.beat = juce::jlimit (1, s.num, (int) std::floor (beatF + 1e-9) + 1);
+    b.beat = juce::jlimit (1, pulsesPerBar, (int) std::floor (beatF + 1e-9) + 1);
     b.beatFraction = juce::jlimit (0.0, 1.0, beatF - (b.beat - 1));
-    b.num = s.num; b.den = s.den; b.bpm = s.bpm;
+    b.num = s.num; b.den = s.den; b.bpm = s.bpm; b.pulse = s.pulse;
     return b;
 }
 
-void TempoMap::forEachClick (juce::int64 s0, juce::int64 s1, double sr,
-                             const std::function<void (juce::int64, bool)>& fn) const
+void TempoMap::forEachClick (juce::int64 s0, juce::int64 s1, double sr, int subdiv, const ClickFn& fn) const
 {
     if (s1 <= s0 || sr <= 0)
         return;
@@ -97,16 +141,24 @@ void TempoMap::forEachClick (juce::int64 s0, juce::int64 s1, double sr,
         if (lo >= hi)
             continue;
 
-        const auto kLo = (juce::int64) std::floor (((double) lo / sr - g.startSec) / g.beatSec) - 1;
-        const auto kHi = (juce::int64) std::ceil  (((double) hi / sr - g.startSec) / g.beatSec) + 1;
+        // clicks per pulse: auto = one per denominator note (6/8 dotted pulse -> 3)
+        const int sub = subdiv > 0 ? subdiv
+                                   : juce::jmax (1, (int) std::llround (g.pulseSec / g.denSec));
+        const double subSec = g.pulseSec / sub;
 
-        for (auto k = kLo; k <= kHi; ++k)
+        const auto barLo = (juce::int64) std::floor (((double) lo / sr - g.startSec) / g.barSec) - 1;
+        const auto barHi = (juce::int64) std::ceil  (((double) hi / sr - g.startSec) / g.barSec) + 1;
+
+        for (auto b = barLo; b <= barHi; ++b)
         {
-            const auto pos = (juce::int64) std::llround ((g.startSec + (double) k * g.beatSec) * sr);
-            if (pos < lo || pos >= hi)
-                continue;
-            const auto m = ((k % g.num) + g.num) % g.num;
-            fn (pos, m == 0);
+            const double barStart = g.startSec + (double) b * g.barSec;
+            for (int j = 0; j * subSec < g.barSec - 1e-9; ++j)
+            {
+                const auto pos = (juce::int64) std::llround ((barStart + j * subSec) * sr);
+                if (pos < lo || pos >= hi)
+                    continue;
+                fn (pos, j == 0 ? 0 : (j % sub == 0 ? 1 : 2));
+            }
         }
     }
 }
@@ -204,25 +256,50 @@ static juce::String portable (const juce::File& f, const juce::File& base)
 //==============================================================================
 // SongDef
 //==============================================================================
+static bool looksLikeSongJson (const juce::File& f)
+{
+    if (! f.hasFileExtension ("json")) return false;
+    juce::var v;
+    if (juce::JSON::parse (f.loadFileAsString(), v).failed()) return false;
+    if (auto* d = v.getDynamicObject())
+        return d->getProperty ("format").toString() == "shedlive-song"
+            || (d->hasProperty ("stems") && ! d->hasProperty ("items"));
+    return false;
+}
+
+juce::File SongDef::findSongFile (const juce::File& dir)
+{
+    if (! dir.isDirectory()) return {};
+    auto named = dir.getChildFile (dir.getFileName() + ".json");
+    if (named.existsAsFile() && looksLikeSongJson (named)) return named;
+    auto legacy = dir.getChildFile (legacyFileName);
+    if (legacy.existsAsFile()) return legacy;
+    for (auto& f : dir.findChildFiles (juce::File::findFiles, false, "*.json"))
+        if (looksLikeSongJson (f))
+            return f;
+    return {};
+}
+
 bool SongDef::load (const juce::File& where, juce::String& error)
 {
-    auto jsonFile = where.isDirectory() ? where.getChildFile (fileName) : where;
-    if (! jsonFile.existsAsFile())
+    auto jf = where.isDirectory() ? findSongFile (where) : where;
+    if (! jf.existsAsFile())
     {
-        error = "No " + juce::String (fileName) + " in " + where.getFullPathName();
+        error = "No song file in " + where.getFullPathName();
         return false;
     }
 
     juce::var root;
-    auto res = juce::JSON::parse (jsonFile.loadFileAsString(), root);
+    auto res = juce::JSON::parse (jf.loadFileAsString(), root);
     if (res.failed() || ! root.isObject())
     {
-        error = jsonFile.getFileName() + ": " + (res.failed() ? res.getErrorMessage() : "not a JSON object");
+        error = jf.getFileName() + ": " + (res.failed() ? res.getErrorMessage() : "not a JSON object");
         return false;
     }
 
     *this = SongDef();
-    folder = jsonFile.getParentDirectory();
+    folder = jf.getParentDirectory();
+    jsonFile = jf;
     name = get (root, "name", folder.getFileName()).toString();
 
     // tempo: either "tempo": [{bar,bpm,num,den}] or "bpm" + "timeSig"
@@ -236,6 +313,7 @@ bool SongDef::load (const juce::File& where, juce::String& error)
             s.bpm = (double) get (t, "bpm", 120.0);
             s.num = (int) get (t, "num", 4);
             s.den = (int) get (t, "den", 4);
+            s.pulse = pulseFromString (get (t, "pulse", "quarter").toString()); // v0.1 files: quarter BPM
             tempo.push_back (s);
         }
     }
@@ -284,6 +362,11 @@ bool SongDef::load (const juce::File& where, juce::String& error)
         click.file = get (c, "file", "").toString();
         click.outs = outsFromVar (get (c, "out"));
         click.gainDb = (float) (double) get (c, "gainDb", -6.0);
+        click.subdiv = juce::jlimit (0, 8, (int) get (c, "subdiv", 0));
+        click.accentOne = (bool) get (c, "accentOne", true);
+        click.accentPulse = (bool) get (c, "accentPulse", true);
+        click.accentHz = (float) (double) get (c, "accentHz", 1600.0);
+        click.beatHz = (float) (double) get (c, "beatHz", 1100.0);
     }
 
     auto cue = get (root, "cues");
@@ -306,6 +389,15 @@ bool SongDef::load (const juce::File& where, juce::String& error)
         end = endModeFromString (e.toString());
 
     lengthSeconds = (double) get (root, "lengthSeconds", 0.0);
+    startOffsetSec = (double) get (root, "startOffsetSec", 0.0);
+
+    if (auto* r = get (root, "midiRoutes").getDynamicObject())
+        for (auto& p : r->getProperties())
+        {
+            const int ch = p.name.toString().getIntValue();
+            if (ch >= 1 && ch <= 16)
+                midiRoutes[(size_t) ch - 1] = p.value.toString();
+        }
     return true;
 }
 
@@ -313,7 +405,7 @@ juce::var SongDef::toVar() const
 {
     auto* root = new juce::DynamicObject();
     root->setProperty ("format", "shedlive-song");
-    root->setProperty ("version", 1);
+    root->setProperty ("version", 2);
     root->setProperty ("name", name);
 
     juce::Array<juce::var> t;
@@ -324,6 +416,7 @@ juce::var SongDef::toVar() const
         o->setProperty ("bpm", s.bpm);
         o->setProperty ("num", s.num);
         o->setProperty ("den", s.den);
+        o->setProperty ("pulse", pulseToString (s.pulse));
         t.add (juce::var (o));
     }
     root->setProperty ("tempo", t);
@@ -359,6 +452,11 @@ juce::var SongDef::toVar() const
     if (click.file.isNotEmpty()) c->setProperty ("file", click.file);
     c->setProperty ("out", outsToVar (click.outs));
     c->setProperty ("gainDb", click.gainDb);
+    c->setProperty ("subdiv", click.subdiv);
+    c->setProperty ("accentOne", click.accentOne);
+    c->setProperty ("accentPulse", click.accentPulse);
+    c->setProperty ("accentHz", click.accentHz);
+    c->setProperty ("beatHz", click.beatHz);
     root->setProperty ("click", juce::var (c));
 
     auto* cu = new juce::DynamicObject();
@@ -375,23 +473,87 @@ juce::var SongDef::toVar() const
     root->setProperty ("end", juce::var (e));
 
     if (lengthSeconds > 0) root->setProperty ("lengthSeconds", lengthSeconds);
+    if (startOffsetSec != 0.0) root->setProperty ("startOffsetSec", startOffsetSec);
+
+    auto* routes = new juce::DynamicObject();
+    for (size_t i = 0; i < midiRoutes.size(); ++i)
+        if (midiRoutes[i].isNotEmpty())
+            routes->setProperty (juce::String ((int) i + 1), midiRoutes[i]);
+    if (routes->getProperties().size() > 0)
+        root->setProperty ("midiRoutes", juce::var (routes));
+    else
+        delete routes;
     return juce::var (root);
 }
 
-bool SongDef::save (juce::String& error) const
+bool SongDef::save (juce::String& error)
 {
     if (! folder.isDirectory() && ! folder.createDirectory())
     {
         error = "Can't create " + folder.getFullPathName();
         return false;
     }
-    auto f = folder.getChildFile (fileName);
+    if (name.trim().isEmpty())
+        name = folder.getFileName();
+
+    auto f = folder.getChildFile (juce::File::createLegalFileName (name.trim()) + ".json");
     if (! f.replaceWithText (juce::JSON::toString (toVar(), false)))
     {
         error = "Can't write " + f.getFullPathName();
         return false;
     }
+    // renamed, or upgraded from v0.1's song.json: remove the old file so there's only one
+    if (jsonFile.existsAsFile() && jsonFile != f && jsonFile.getParentDirectory() == folder)
+        jsonFile.deleteFile();
+    jsonFile = f;
     return true;
+}
+
+bool SongDef::saveIntoLibrary (const juce::File& libraryDir, juce::String& error)
+{
+    if (name.trim().isEmpty())
+    {
+        error = "Give the song a name first";
+        return false;
+    }
+    auto dest = libraryDir.getChildFile (juce::File::createLegalFileName (name.trim()));
+    if (dest == folder)
+        return save (error);
+    if (dest.exists() && ! dest.findChildFiles (juce::File::findFilesAndDirectories, false).isEmpty())
+    {
+        error = "There's already a song folder called " + dest.getFileName();
+        return false;
+    }
+    if (! dest.createDirectory())
+    {
+        error = "Can't create " + dest.getFullPathName();
+        return false;
+    }
+
+    auto copyIn = [&] (juce::String& rel) -> bool
+    {
+        if (rel.isEmpty()) return true;
+        auto src = folder.getChildFile (rel);
+        auto target = dest.getChildFile (src.getFileName());
+        if (! src.existsAsFile() || ! src.copyFileTo (target))
+        {
+            error = "Couldn't copy " + src.getFullPathName();
+            return false;
+        }
+        rel = target.getFileName();
+        return true;
+    };
+
+    for (auto& s : stems)
+        if (! copyIn (s.file)) return false;
+    for (auto& m : markers)
+        if (! copyIn (m.cueFile)) return false;
+    if (! copyIn (midiFile) || ! copyIn (click.file))
+        return false;
+
+    folder = dest;
+    jsonFile = juce::File();
+    return save (error);
 }
 
 // "01_Drums" -> 1, "Drums_12" -> 12, else 0
@@ -462,9 +624,7 @@ SongDef SongDef::fromWavFolder (const juce::File& dir, const std::function<int (
             s.stems.push_back (d);
         }
 
-    int clickOut = 0;
-    while (used.count (clickOut)) ++clickOut;
-    s.click.outs = { clickOut };
+    // click.outs stays empty = the default click output from Settings
 
     if (auto mid = dir.findChildFiles (juce::File::findFiles, false, "*.mid;*.midi"); ! mid.isEmpty())
         s.midiFile = mid[0].getFileName();

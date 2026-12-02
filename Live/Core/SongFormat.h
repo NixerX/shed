@@ -4,27 +4,40 @@
 #include <juce_core/juce_core.h>
 #include <vector>
 #include <functional>
+#include <array>
 
 namespace shedlive
 {
 
 //==============================================================================
-// Tempo map. Tempo is in quarter notes per minute (like every DAW). The click
-// ticks once per denominator note: 4/4 = 4 quarter clicks, 6/8 = 6 eighth clicks.
+// Tempo map. "bpm" is counted in the segment's pulse, the way you'd count it:
+// 6/8 felt in two = dotted-quarter pulse, so 6/8 @ 60 means two big beats a second-ish.
+// Files from v0.1 have no pulse and are quarter-note BPM (Pulse::Quarter).
+enum class Pulse { Quarter, Eighth, DottedQuarter, Half };
+double pulseQuarters (Pulse);                       // 1, 0.5, 1.5, 2
+juce::String pulseToString (Pulse);
+Pulse pulseFromString (const juce::String&, Pulse fallback = Pulse::Quarter);
+Pulse defaultPulseFor (int num, int den);           // 6/8, 9/8, 12/8 -> dotted quarter; x/8 -> eighth; x/2 -> half
+
 struct TempoSegment
 {
     int bar = 1;        // 1-based bar this segment starts on
-    double bpm = 120.0;
+    double bpm = 120.0; // in pulses per minute
     int num = 4, den = 4;
+    Pulse pulse = Pulse::Quarter;
 };
+
+// One click: sample position and level (0 = bar downbeat, 1 = pulse, 2 = subdivision)
+using ClickFn = std::function<void (juce::int64, int)>;
 
 struct BarBeat
 {
     int bar = 1;         // 1-based; count-in bars are 0, -1, ...
-    int beat = 1;        // 1-based
+    int beat = 1;        // 1-based, in pulses
     double beatFraction = 0.0;
     int num = 4, den = 4;
-    double bpm = 120.0;
+    double bpm = 120.0;  // as written (pulses per minute)
+    Pulse pulse = Pulse::Quarter;
 };
 
 class TempoMap
@@ -37,16 +50,16 @@ public:
     BarBeat barBeatAt (double seconds) const;
     double bpmAt (double seconds) const { return barBeatAt (seconds).bpm; }
 
-    // Calls fn (sample, isDownbeat) for every click whose sample position is in [s0, s1).
-    // Integer sample maths so consecutive blocks never double up or drop a click.
-    void forEachClick (juce::int64 s0, juce::int64 s1, double sampleRate,
-                       const std::function<void (juce::int64, bool)>& fn) const;
+    // Calls fn for every click whose sample position is in [s0, s1). subdiv = clicks per
+    // pulse (0 = auto: one per denominator note). Integer sample maths, so consecutive
+    // blocks never double up or drop a click. Each bar restarts the pattern (odd meters work).
+    void forEachClick (juce::int64 s0, juce::int64 s1, double sampleRate, int subdiv, const ClickFn& fn) const;
 
 private:
     struct Seg
     {
-        int bar; double bpm; int num, den;
-        double startSec, beatSec, barSec;
+        int bar; double bpm; int num, den; Pulse pulse;
+        double startSec, pulseSec, barSec, denSec;
     };
     const Seg& segAt (double seconds) const;
 
@@ -86,13 +99,18 @@ struct ClickDef
     enum class Mode { Generate, File, Off };
     Mode mode = Mode::Generate;
     juce::String file;      // when mode == File
-    Outs outs;
+    Outs outs;              // empty = the default click output from Settings
     float gainDb = -6.0f;
+    int subdiv = 0;         // clicks per pulse, 0 = auto (one per denominator note)
+    bool accentOne = true;  // different sound on beat 1
+    bool accentPulse = true;// subdivisions quieter than the pulse
+    float accentHz = 1600.0f, beatHz = 1100.0f;
 };
 
 struct SongDef
 {
-    juce::File folder;      // where song.json lives
+    juce::File folder;      // the song's folder
+    juce::File jsonFile;    // <Name>.json in that folder (v0.1 used song.json)
     juce::String name;
     std::vector<TempoSegment> tempo { TempoSegment {} };
     int countInBars = 1;
@@ -106,10 +124,18 @@ struct SongDef
     EndMode end = EndMode::Stop;
     double gapSeconds = 5.0;
     double lengthSeconds = 0.0; // 0 = longest stem
+    double startOffsetSec = 0.0; // where bar 1 is in the stems: > 0 skips a lead-in, < 0 delays the stems
+    std::array<juce::String, 16> midiRoutes; // per MIDI channel: output device name, empty = Settings default
 
-    static constexpr const char* fileName = "song.json";
+    static constexpr const char* legacyFileName = "song.json";
+    static juce::File findSongFile (const juce::File& folder); // <folder name>.json, song.json, or any song json
+    static bool isSongFolder (const juce::File& folder) { return findSongFile (folder) != juce::File(); }
+
     bool load (const juce::File& folderOrJson, juce::String& error);
-    bool save (juce::String& error) const;
+    // Writes <folder>/<Name>.json (replacing an older song.json / old-name json in that folder).
+    bool save (juce::String& error);
+    // Import: makes <libraryDir>/<Name>/, copies the stems/MIDI/cues/click file in, and saves there.
+    bool saveIntoLibrary (const juce::File& libraryDir, juce::String& error);
     juce::var toVar() const;
 
     // LP-16 style: build a song from a folder of WAVs. Files named "01_Drums.wav"

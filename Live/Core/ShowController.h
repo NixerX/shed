@@ -17,6 +17,10 @@ public:
     SetDef& getSet() { return set; }
     void setEdited();                    // call after changing items (reorder, end overrides)
     void reloadAll();                    // after the audio device / sample rate changed
+    void setDefaults (const LoadDefaults& d) { defaults = d; }   // call reloadAll() after
+    const LoadDefaults& getDefaults() const { return defaults; }
+    const SongDef* getCurrentSongDef() const { return current != nullptr ? &current->def : nullptr; }
+    bool isPlaying() const { return engine.isPlaying(); }
 
     // ---- controls ----
     void play();
@@ -38,6 +42,7 @@ public:
         double positionSec = 0, lengthSec = 0, gapRemainingSec = 0;
         BarBeat barBeat;
         bool continuePending = false;
+        bool hasSet = false;             // a set file is open (it may still be empty)
         EndMode endMode = EndMode::Stop;
     };
     Status getStatus() const;
@@ -71,6 +76,7 @@ private:
 
     int seenEnded = 0, seenSegued = 0, seenStopped = 0, seenBedDone = 0;
     juce::int64 gapEndsAt = -1;
+    LoadDefaults defaults;
     juce::StringArray problems;
 };
 

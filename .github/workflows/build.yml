@@ -78,38 +78,46 @@ jobs:
           grep -q "bed: Drone" smoke.log
           grep -q "Program change 6 Channel 1" smoke.log
           ! grep -q PROBLEM smoke.log
+          grep -q "Channel 2  -> Lights" smoke.log
+          $TOOL analyse "demo-show/songs/Song A/01_Beats.wav" | tee analyse.log
+          grep -q "bpm=120.00 bar1=0.0000" analyse.log
 
+      # Plain files with plain names: ShedLive.exe, ShedLive-linux, ShedLive-macOS.zip (Mac apps have to be zipped).
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
-          APP=build/Shed_artefacts/Release/Shed.app
-          codesign --force --deep -s - "$APP"
-          ditto -c -k --keepParent "$APP" Shed-macOS.zip
-          LIVE="build/ShedLive_artefacts/Release/Shed Live.app"
-          codesign --force --deep -s - "$LIVE"
-          ditto -c -k --keepParent "$LIVE" ShedLive-macOS.zip
+          mkdir -p dist
+          for APP in Shed ShedLive; do
+            codesign --force --deep -s - "build/${APP}_artefacts/Release/${APP}.app"
+            ditto -c -k --keepParent "build/${APP}_artefacts/Release/${APP}.app" "dist/${APP}-macOS.zip"
+          done
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path build/Shed_artefacts/Release/Shed.exe, README.md -DestinationPath Shed-Windows.zip
-          Compress-Archive -Path "build/ShedLive_artefacts/Release/Shed Live.exe", Live/README.md -DestinationPath ShedLive-Windows.zip
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/Shed_artefacts/Release/Shed.exe dist/Shed.exe
+          Copy-Item build/ShedLive_artefacts/Release/ShedLive.exe dist/ShedLive.exe
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
-          tar -czf Shed-Linux-x86_64.tar.gz -C build/Shed_artefacts/Release Shed
-          tar -czf ShedLive-Linux-x86_64.tar.gz -C build/ShedLive_artefacts/Release "Shed Live"
+          mkdir -p dist
+          cp build/Shed_artefacts/Release/Shed dist/Shed-linux
+          cp build/ShedLive_artefacts/Release/ShedLive dist/ShedLive-linux
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShedLive-${{ matrix.name }}
+          path: dist/ShedLive*
 
       - uses: actions/upload-artifact@v4
         with:
           name: Shed-${{ matrix.name }}
           path: |
-            Shed-*.zip
-            Shed-*.tar.gz
-            ShedLive-*.zip
-            ShedLive-*.tar.gz
+            dist/Shed.exe
+            dist/Shed-*
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -125,3 +133,6 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          body: |
+            **Shed Live**: `ShedLive.exe` (Windows, with ASIO), `ShedLive-macOS.zip` (Mac, unzip and right-click > Open the first time), `ShedLive-linux` (x86_64, `chmod +x` it first).
+            **Shed** (the DAW): `Shed.exe`, `Shed-macOS.zip`, `Shed-linux`.

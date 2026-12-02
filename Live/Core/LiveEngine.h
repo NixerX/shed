@@ -14,7 +14,16 @@ struct MidiSink
 {
     virtual ~MidiSink() = default;
     // Called on the audio thread. Event sample positions are offsets into this block.
-    virtual void sendBlock (const juce::MidiBuffer& events, int numSamples, double sampleRate) = 0;
+    // routes: the playing song's per-channel output overrides (device names, empty = default), may be null.
+    virtual void sendBlock (const juce::MidiBuffer& events, int numSamples, double sampleRate,
+                            const std::array<juce::String, 16>* routes) = 0;
+};
+
+// Show-wide defaults a song falls back on when it doesn't set its own.
+struct LoadDefaults
+{
+    Outs clickOuts;   // where the click goes if the song doesn't say
+    Outs cueOuts;     // where cues go if the song doesn't say (empty = with the click)
 };
 
 // Reads [start, start+length) device-rate samples of a file into RAM, resampled to deviceRate.
@@ -29,7 +38,8 @@ class SongInstance
 {
 public:
     static std::shared_ptr<SongInstance> load (const SongDef&, juce::AudioFormatManager&, juce::TimeSliceThread&,
-                                               double sampleRate, int blockSize, juce::StringArray& problems);
+                                               double sampleRate, int blockSize, juce::StringArray& problems,
+                                               const LoadDefaults& defaults = {});
     ~SongInstance();
 
     SongDef def;
@@ -37,6 +47,7 @@ public:
     double sampleRate = 48000.0;
     juce::int64 length = 0;          // samples, bar 1 = sample 0
     juce::int64 countInSamples = 0;
+    juce::int64 startOffset = 0;     // samples: where bar 1 sits inside the stem files
 
     struct Stem
     {
@@ -72,6 +83,7 @@ public:
     bool generateClick = true;
     Outs clickOuts;
     float clickGain = 0.5f;
+    ClickDef click;
 
     juce::String sectionAt (juce::int64 pos) const;
     int regionIndexAt (juce::int64 pos) const;

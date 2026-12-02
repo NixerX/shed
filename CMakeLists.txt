@@ -18,7 +18,8 @@ option(SHED_LIVE_TOOLS "Build ShedLiveRender, the headless Shed Live test bench"
 set(SHEDLIVE_CORE
     Live/Core/SongFormat.cpp
     Live/Core/LiveEngine.cpp
-    Live/Core/ShowController.cpp)
+    Live/Core/ShowController.cpp
+    Live/Core/Analysis.cpp)
 
 if(SHED_BUILD_GUI)
 
@@ -72,7 +73,7 @@ endif() # SHED_BUILD_GUI
 #==============================================================================
 if(SHED_BUILD_GUI)
     juce_add_gui_app(ShedLive
-        PRODUCT_NAME "Shed Live"
+        PRODUCT_NAME "ShedLive"
         COMPANY_NAME "JCS"
         BUNDLE_ID com.jcs.shedlive)
 
@@ -81,7 +82,8 @@ if(SHED_BUILD_GUI)
     target_sources(ShedLive PRIVATE
         ${SHEDLIVE_CORE}
         Live/App/Main.cpp
-        Live/App/LiveComponent.cpp)
+        Live/App/LiveComponent.cpp
+        Live/App/SongEditor.cpp)
 
     target_include_directories(ShedLive PRIVATE Live/Core)
 

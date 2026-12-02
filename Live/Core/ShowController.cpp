@@ -121,7 +121,7 @@ std::shared_ptr<SongInstance> ShowController::loadSong (int i)
         return {};
     }
     return SongInstance::load (d, formats, engine.getReaderThread(), engine.getSampleRate(),
-                               engine.getBlockSize(), problems);
+                               engine.getBlockSize(), problems, defaults);
 }
 
 void ShowController::retire (std::shared_ptr<SongInstance> s)
@@ -321,6 +321,7 @@ ShowController::Status ShowController::getStatus() const
 {
     Status s;
     s.cursor = cursor;
+    s.hasSet = set.file != juce::File();
     const int n = (int) set.items.size();
     if (bed != nullptr && engine.isBedPlaying())
         s.bedName = bed->name;

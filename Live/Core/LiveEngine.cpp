@@ -57,7 +57,7 @@ bool readFileRegion (juce::AudioFormatManager& fm, const juce::File& file, juce:
 //==============================================================================
 std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::AudioFormatManager& fm,
                                                   juce::TimeSliceThread& thread, double sr, int blockSize,
-                                                  juce::StringArray& problems)
+                                                  juce::StringArray& problems, const LoadDefaults& defaults)
 {
     std::shared_ptr<SongInstance> s (new SongInstance());
     s->def = def;
@@ -66,6 +66,8 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
     s->countInSamples = (juce::int64) std::llround (-s->tempo.secondsForBar (1.0 - def.countInBars) * sr);
 
     const auto prefix = def.name + ": ";
+    s->startOffset = (juce::int64) std::llround (def.startOffsetSec * sr);
+    const Outs clickOuts = def.click.outs.empty() ? defaults.clickOuts : def.click.outs;
 
     auto stemDefs = def.stems;
     if (def.click.mode == ClickDef::Mode::File && def.click.file.isNotEmpty())
@@ -73,7 +75,7 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
         StemDef c;
         c.name = "Click";
         c.file = def.click.file;
-        c.outs = def.click.outs;
+        c.outs = clickOuts;
         c.gainDb = def.click.gainDb;
         stemDefs.push_back (c);
     }
@@ -99,7 +101,7 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
         st->file = f;
         st->numChannels = juce::jlimit (1, 2, (int) reader->numChannels);
         st->ratio = reader->sampleRate / sr;
-        longest = juce::jmax (longest, (juce::int64) std::floor ((double) reader->lengthInSamples / st->ratio));
+        longest = juce::jmax (longest, (juce::int64) std::floor ((double) reader->lengthInSamples / st->ratio) - s->startOffset);
 
         const int bufferSamples = (int) (reader->sampleRate * 4.0);
         auto* readerSource = new juce::AudioFormatReaderSource (reader, true);
@@ -121,7 +123,10 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
 
         st->gain = juce::Decibels::decibelsToGain (d.gainDb);
         st->mute = d.mute;
+        const auto firstFileSample = s->startOffset > 0 ? (juce::int64) std::llround ((double) s->startOffset * st->ratio) : 0;
+        st->buffering->setNextReadPosition (firstFileSample);
         st->top->prepareToPlay (blockSize, sr); // starts buffering (and prefills)
+        st->buffering->setNextReadPosition (firstFileSample);
         s->stems.push_back (std::move (st));
     }
 
@@ -187,7 +192,7 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
         {
             juce::AudioBuffer<float> b;
             juce::String err;
-            if (! readFileRegion (fm, st->file, r.start, r.end - r.start, sr, b, err))
+            if (! readFileRegion (fm, st->file, r.start + s->startOffset, r.end - r.start, sr, b, err))
             {
                 problems.add (prefix + err);
                 b.setSize (st->numChannels, (int) (r.end - r.start));
@@ -211,12 +216,13 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
         else
             problems.add (prefix + err);
     }
-    s->cueOuts = def.cueOuts.empty() ? def.click.outs : def.cueOuts;
+    s->cueOuts = ! def.cueOuts.empty() ? def.cueOuts : ! defaults.cueOuts.empty() ? defaults.cueOuts : clickOuts;
     s->cueGain = juce::Decibels::decibelsToGain (def.cueGainDb);
 
     s->generateClick = def.click.mode == ClickDef::Mode::Generate;
-    s->clickOuts = def.click.outs;
+    s->clickOuts = clickOuts;
     s->clickGain = juce::Decibels::decibelsToGain (def.click.gainDb);
+    s->click = def.click;
     if (def.click.mode != ClickDef::Mode::Off && s->clickOuts.empty())
         problems.add (prefix + "click has no output");
 
@@ -389,7 +395,8 @@ void LiveEngine::process (float* const* outputs, int numOutputs, int numSamples)
             loopingAtomic = looping && state == State::Playing;
 
             if (midiSink != nullptr && ! midiOut.isEmpty())
-                midiSink->sendBlock (midiOut, numSamples, sampleRate);
+                midiSink->sendBlock (midiOut, numSamples, sampleRate,
+                                     current != nullptr ? &current->def.midiRoutes : nullptr);
         }
     }
     samplesProcessed += numSamples;
@@ -489,8 +496,14 @@ void LiveEngine::renderSpan (SongInstance& s, float* const* outs, int numOuts, i
                         juce::jmin (scratchSize, (int) std::ceil (len * st.ratio) + 8));
                     st.buffering->waitForNextAudioBlockReady (want, 5000);
                 }
-                juce::AudioSourceChannelInfo info (&scratch, 0, len);
-                st.top->getNextAudioBlock (info); // always read, even muted, to stay in sync
+                // bar 1 before the start of the file (negative offset): silence until the file starts
+                const auto filePos = p + s.startOffset;
+                const int silent = filePos < 0 ? (int) juce::jmin ((juce::int64) len, -filePos) : 0;
+                if (silent < len)
+                {
+                    juce::AudioSourceChannelInfo info (&scratch, silent, len - silent);
+                    st.top->getNextAudioBlock (info); // always read, even muted, to stay in sync
+                }
             }
 
             if (st.mute.load() || st.outs.empty())
@@ -513,12 +526,12 @@ void LiveEngine::renderSpan (SongInstance& s, float* const* outs, int numOuts, i
     // ---- generated click (count-in too) ----
     if (s.generateClick && ! s.clickOuts.empty())
     {
-        std::array<std::pair<int, bool>, 64> starts;
+        std::array<std::pair<int, int>, 128> starts;
         size_t numStarts = 0;
-        s.tempo.forEachClick (p, p + len, sampleRate, [&] (juce::int64 at, bool accent)
+        s.tempo.forEachClick (p, p + len, sampleRate, s.click.subdiv, [&] (juce::int64 at, int level)
         {
             if (numStarts < starts.size())
-                starts[numStarts++] = { (int) (at - p), accent };
+                starts[numStarts++] = { (int) (at - p), level };
         });
 
         if (numStarts > 0 || click.remaining > 0)
@@ -530,9 +543,11 @@ void LiveEngine::renderSpan (SongInstance& s, float* const* outs, int numOuts, i
             {
                 while (ns < numStarts && starts[ns].first <= i)
                 {
-                    const bool acc = starts[ns].second;
-                    click.freq = acc ? 1600.0 : 1100.0;
-                    click.amp = acc ? 1.0f : 0.7f;
+                    const int level = starts[ns].second;
+                    const bool accent = level == 0 && s.click.accentOne;
+                    const bool quiet = level == 2 && s.click.accentPulse;
+                    click.freq = accent ? s.click.accentHz : s.click.beatHz;
+                    click.amp = accent ? 1.0f : quiet ? 0.4f : 0.75f;
                     click.total = click.remaining = (int) (sampleRate * 0.035);
                     click.phase = 0;
                     ++ns;

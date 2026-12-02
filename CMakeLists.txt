@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
-project(Shed VERSION 0.1.0 LANGUAGES C CXX)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" SHED_VERSION LIMIT_COUNT 1)
+project(Shed VERSION ${SHED_VERSION} LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,8 +28,11 @@ juce_add_gui_app(Shed
     PRODUCT_NAME "Shed"
     COMPANY_NAME "JCS"
     BUNDLE_ID com.jcs.shed
+    ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/ShedIcon.png"
     MICROPHONE_PERMISSION_ENABLED TRUE
-    MICROPHONE_PERMISSION_TEXT "Shed needs audio input to record.")
+    MICROPHONE_PERMISSION_TEXT "Shed needs audio input to record."
+    BLUETOOTH_PERMISSION_ENABLED TRUE
+    BLUETOOTH_PERMISSION_TEXT "Shed uses Bluetooth to talk to Bluetooth MIDI devices.")
 
 juce_generate_juce_header(Shed)
 
@@ -75,7 +79,10 @@ if(SHED_BUILD_GUI)
     juce_add_gui_app(ShedLive
         PRODUCT_NAME "ShedLive"
         COMPANY_NAME "JCS"
-        BUNDLE_ID com.jcs.shedlive)
+        BUNDLE_ID com.jcs.shedlive
+        ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/ShedLiveIcon.png"
+        BLUETOOTH_PERMISSION_ENABLED TRUE
+        BLUETOOTH_PERMISSION_TEXT "Shed Live uses Bluetooth to talk to Bluetooth MIDI controllers and devices.")
 
     juce_generate_juce_header(ShedLive)
 

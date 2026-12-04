@@ -340,8 +340,12 @@ void MainComponent::changeListenerCallback (ChangeBroadcaster* source)
 bool MainComponent::keyPressed (const KeyPress& k)
 {
     const auto mods = k.getModifiers();
-    const int code = k.getKeyCode();
-    const auto ch = CharacterFunctions::toLowerCase (k.getTextCharacter());
+    // Linux reports letter keys as lowercase key codes ('t'), Windows/Mac as uppercase ('T'), and with Ctrl
+    // held the text character is a control code, so normalise letters to uppercase before matching.
+    int code = k.getKeyCode();
+    if (code >= 'a' && code <= 'z') code = code - 'a' + 'A';
+    auto ch = CharacterFunctions::toLowerCase (k.getTextCharacter());
+    if (ch < 32 && code >= 'A' && code <= 'Z') ch = (juce_wchar) (code - 'A' + 'a');
 
     if (mods.isCommandDown())
     {

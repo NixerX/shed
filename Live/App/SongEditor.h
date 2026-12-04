@@ -25,6 +25,7 @@ public:
     // The selected interface's output count; fills the Out dropdowns (singles and stereo pairs).
     static void setOutputCount (int numOutputs);
     static int outputCount();
+    static void fillOutBox (juce::ComboBox&, const juce::String& value, const juce::String& hint);
 
     void detectTempo();   // guess BPM + bar 1 (runs in the background)
     void findBarOne();    // bar 1 only, with the BPM that's typed in

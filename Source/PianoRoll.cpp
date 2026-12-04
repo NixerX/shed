@@ -76,7 +76,7 @@ public:
         {
             const int y = (127 - n) * rowH;
             if (y > clipR.getBottom() || y + rowH < clipR.getY()) continue;
-            g.setColour (isBlack (n) ? Colour (0xff26262b) : Colour (0xff2e2e34));
+            g.setColour (isBlack (n) ? shedtheme::pick (0xff26262b, 0xffd9dce2) : shedtheme::pick (0xff2e2e34, 0xffeceef1));
             g.fillRect (clipR.getX(), y, clipR.getWidth(), rowH);
             if (n % 12 == 0)
             {
@@ -123,7 +123,7 @@ public:
             if (n.start >= clip.length) col = col.withAlpha (0.35f);
             g.setColour (col);
             g.fillRoundedRectangle (r, 2.0f);
-            g.setColour ((int) i == selected ? Colours::white : Colours::black.withAlpha (0.6f));
+            g.setColour ((int) i == selected ? shedtheme::text() : Colours::black.withAlpha (0.6f));
             g.drawRoundedRectangle (r, 2.0f, (int) i == selected ? 2.0f : 1.0f);
         }
 
@@ -398,13 +398,13 @@ public:
         addAndMakeVisible (zoomOut);
         addAndMakeVisible (zoomIn);
 
-        info.setColour (Label::textColourId, Colours::lightgrey);
+        info.setColour (Label::textColourId, shedtheme::text());
         addAndMakeVisible (info);
 
         help.setText ("Click: add  |  Drag: move/resize  |  Right/double-click: delete  |  Alt-drag: velocity  |  Arrows: nudge",
                       dontSendNotification);
         help.setFont (FontOptions (11.0f));
-        help.setColour (Label::textColourId, Colours::grey);
+        help.setColour (Label::textColourId, shedtheme::dim());
         addAndMakeVisible (help);
 
         grid.onSelectionChanged = [this] { updateInfo(); };

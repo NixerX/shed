@@ -24,6 +24,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Version
+        shell: bash
+        run: echo "SHED_VER=$(tr -d '[:space:]' < VERSION)" >> $GITHUB_ENV
+
       - name: Fetch JUCE
         run: git clone --depth 1 --branch 8.0.4 https://github.com/juce-framework/JUCE.git JUCE
 
@@ -85,6 +89,12 @@ jobs:
           grep -q "5.0027  PLAYING | #1 Song A | Outro" jump.log
           grep -q "MIDI clock ticks sent: 696" jump.log
 
+      - name: Shed Reaper import/export test
+        if: runner.os == 'Linux'
+        run: |
+          build/ShedRppTest_artefacts/Release/ShedRppTest rpptest | tee rpp.log
+          grep -q "RPP TESTS PASSED" rpp.log
+
       # One download per platform with both apps and the manual inside.
       - name: Manual (PDF)
         continue-on-error: true
@@ -102,7 +112,7 @@ jobs:
             codesign --force --deep -s - "build/${APP}_artefacts/Release/${APP}.app"
             ditto "build/${APP}_artefacts/Release/${APP}.app" "stage/${APP}.app"
           done
-          ditto -c -k stage "dist/ShedSuite-macOS.zip"
+          ditto -c -k stage "dist/ShedSuite-${SHED_VER}-macOS.zip"
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -111,7 +121,7 @@ jobs:
           New-Item -ItemType Directory -Force dist, stage | Out-Null
           Copy-Item build/Shed_artefacts/Release/Shed.exe stage/Shed.exe
           Copy-Item build/ShedLive_artefacts/Release/ShedLive.exe stage/ShedLive.exe
-          Compress-Archive -Path stage/* -DestinationPath dist/ShedSuite-Windows.zip
+          Compress-Archive -Path stage/* -DestinationPath "dist/ShedSuite-$env:SHED_VER-Windows.zip"
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
@@ -119,17 +129,17 @@ jobs:
           mkdir -p dist stage
           cp build/Shed_artefacts/Release/Shed stage/Shed
           cp build/ShedLive_artefacts/Release/ShedLive stage/ShedLive
-          tar -czf dist/ShedSuite-Linux.tar.gz -C stage .
+          tar -czf "dist/ShedSuite-${SHED_VER}-Linux.tar.gz" -C stage .
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ShedSuite-${{ matrix.name }}
+          name: ShedSuite-${{ env.SHED_VER }}-${{ matrix.name }}
           path: dist/ShedSuite*
 
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
-          name: Manual
+          name: Manual-${{ env.SHED_VER }}
           path: stage/Manual.pdf
           if-no-files-found: ignore
 
@@ -160,7 +170,7 @@ jobs:
           files: dist/*
           body: |
             One download per computer, with Shed (the DAW), Shed Live (the backing-track player) and the manual (`Manual.pdf`) inside:
-            **Windows**: `ShedSuite-Windows.zip`. Unzip it; Shed Live has ASIO built in.
-            **Mac**: `ShedSuite-macOS.zip`. Unzip, then right-click > Open each app the first time.
-            **Linux** (x86_64): `ShedSuite-Linux.tar.gz`. Unpack with `tar xzf`; the two files are already executable.
+            **Windows**: `ShedSuite-<version>-Windows.zip`. Unzip it; Shed Live has ASIO built in.
+            **Mac**: `ShedSuite-<version>-macOS.zip`. Unzip, then right-click > Open each app the first time.
+            **Linux** (x86_64): `ShedSuite-<version>-Linux.tar.gz`. Unpack with `tar xzf`; the two files are already executable.
             `Manual.pdf` is also here on its own.

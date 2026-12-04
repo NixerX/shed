@@ -27,6 +27,14 @@ struct LoadDefaults
     int countInBars = 1;
     bool ramPreload = true;  // load whole stems into memory: instant starts, gapless jumps, no disk hiccups
     double warnSec = 30.0, alertSec = 10.0;
+    float clickTrimDb = 0.0f;  // added to every song's click level (Settings > Defaults)
+    // secondary click for songs that don't set their own
+    bool secondary = false;
+    Outs outs2;
+    float gainDb2 = -12.0f;
+    int subdiv2 = 2;
+    float hz2 = 800.0f;
+    int numOutputs = 0;        // outputs on the current interface (0 = unknown): used to warn about missing ones
 };
 
 // Reads [start, start+length) device-rate samples of a file into RAM, resampled to deviceRate.

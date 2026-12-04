@@ -1,9 +1,10 @@
 #include "MainComponent.h"
 #include "Theme.h"
+#include "FlatLook.h"
 
 using namespace juce;
 
-class ShedLookAndFeel : public LookAndFeel_V4
+class ShedLookAndFeel : public FlatLook
 {
 public:
     ShedLookAndFeel() { shedtheme::style (*this, true); }
@@ -66,7 +67,7 @@ public:
             centreWithSize (getWidth(), getHeight());
             setVisible (true);
             content->grabKeyboardFocus();
-            setName ("Shed - untitled");
+            setName ("Shed " JUCE_APPLICATION_VERSION_STRING " - untitled");
         }
 
         ~MainWindow() override

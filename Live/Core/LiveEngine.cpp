@@ -252,12 +252,39 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
 
     s->generateClick = def.click.mode == ClickDef::Mode::Generate;
     s->clickOuts = clickOuts;
-    s->clickGain = juce::Decibels::decibelsToGain (def.click.gainDb);
-    s->clickOuts2 = def.click.outs2;
-    s->clickGain2 = juce::Decibels::decibelsToGain (def.click.gainDb2);
+    s->clickGain = juce::Decibels::decibelsToGain (def.click.gainDb + defaults.clickTrimDb);
     s->click = def.click;
+    if (! def.click.secondary && defaults.secondary)
+    {
+        s->click.secondary = true;
+        s->click.outs2 = defaults.outs2;
+        s->click.gainDb2 = defaults.gainDb2;
+        s->click.subdiv2 = defaults.subdiv2;
+        s->click.hz2 = defaults.hz2;
+    }
+    s->clickOuts2 = s->click.outs2;
+    s->clickGain2 = juce::Decibels::decibelsToGain (s->click.gainDb2 + defaults.clickTrimDb);
     if (def.click.mode != ClickDef::Mode::Off && s->clickOuts.empty())
         problems.add (prefix + "click has no output");
+
+    // outputs that don't exist on this interface
+    if (defaults.numOutputs > 0)
+    {
+        auto check = [&] (const juce::String& what, const Outs& outs)
+        {
+            for (auto o : outs)
+                if (o >= defaults.numOutputs)
+                {
+                    problems.add (prefix + what + " goes to output " + juce::String (o + 1) + ", but this interface only has "
+                                  + juce::String (defaults.numOutputs));
+                    return;
+                }
+        };
+        for (auto& st : def.stems) check (st.name, st.outs);
+        if (s->generateClick || def.click.mode == ClickDef::Mode::File) check ("click", s->clickOuts);
+        if (s->generateClick && s->click.secondary) check ("secondary click", s->clickOuts2);
+        if (! def.markers.empty()) check ("cues", s->cueOuts);
+    }
 
     return s;
 }

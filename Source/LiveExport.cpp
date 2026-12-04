@@ -127,6 +127,10 @@ public:
                 song.stems.push_back (sd);
             }
 
+            for (auto* t : engine.getTracks())
+                if (t->type == TrackType::Midi && t->liveMidiDevice.isNotEmpty())
+                    song.midiRoutes[(size_t) jlimit (0, 15, t->midiChannel - 1)] = t->liveMidiDevice;
+
             const auto midiName = File::createLegalFileName (song.name) + ".mid";
             if (writeMidi (engine, r, endSec, song.folder.getChildFile (midiName)))
                 song.midiFile = midiName;
@@ -203,6 +207,7 @@ static void importMidi (Engine& engine, const SongDef& def, Region& region, doub
         if (it != byChannel.end()) return it->second;
         auto* t = engine.addTrack (TrackType::Midi, def.name + " MIDI ch" + String (ch));
         t->midiChannel = ch;
+        t->liveMidiDevice = def.midiRoutes[(size_t) jlimit (0, 15, ch - 1)];
         byChannel[ch] = t;
         return t;
     };

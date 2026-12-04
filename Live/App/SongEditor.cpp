@@ -43,6 +43,7 @@ const char* pulseNames[] = { "Quarter", "Eighth", "Dotted quarter", "Half" };
 //==============================================================================
 void SongEditor::setOutputCount (int n) { g_outputCount = n; }
 int SongEditor::outputCount() { return g_outputCount; }
+void SongEditor::fillOutBox (juce::ComboBox& b, const juce::String& v, const juce::String& h) { b.clear (juce::dontSendNotification); setupOutBox (b, v, h); }
 
 struct SongEditor::TempoRow : public juce::Component
 {

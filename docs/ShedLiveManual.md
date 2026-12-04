@@ -191,24 +191,36 @@ and lights, and a setlist you run from a foot controller.
   Shed (the DAW in the same download) can author songs and export them straight
   into Shed Live.
 
-  Songs menu > New song at playhead      marks a song (a "region") on the timeline.
-  Songs menu > Songs & markers...        name, where bar 1 is, where it ends, tempo
-                                         and time signature changes, markers, what
-                                         happens at the end, count-in, and MIDI
-                                         program changes / CCs by bar.
+  The ruler has three rows above the bar numbers:
+    SONGS     drag on empty space to make a song (a "region"); drag a song to move it,
+              drag its edges to resize; double-click to edit; right-click to rename/delete.
+    MARKERS   double-click inside a song to add a marker; drag to move (whole bars,
+              hold Shift for free); right-click to rename, make it a vamp, or delete.
+    TEMPO     double-click inside a song to add a tempo / time-signature change on that
+              bar; right-click a change to edit or delete it.
+  Grid dropdown (next to Snap): auto, bar, 1/4, 1/8, 1/16, 1/32, and triplets.
+
+  Songs menu > Songs & markers...        everything about each song in one window,
+                                         including MIDI program changes / CCs by bar.
   Track right-click > Shed Live output   which output a track's stem goes to (blank =
                                          automatic pairs in track order). MIDI tracks
-                                         get a MIDI channel instead.
+                                         get a MIDI channel and device instead.
   Songs menu > Export to Shed Live...    tick songs, name the set, pick your library
                                          folder. Each song becomes a folder with
                                          stems rendered from its bar 1, its MIDI file
                                          and its .json, plus a set file in the order
                                          shown.
   Songs menu > Import Shed Live set...   brings a set or song back into Shed as songs.
-  File > Open (or drag an .rpp onto Shed)  opens a Reaper session as a new project.
-  Songs menu > Import / Export Reaper session   .RPP files: tracks, audio clips, tempo,
-                                         markers and regions. Effects, automation and
-                                         MIDI items are not carried over.
+
+  Reaper sessions (.rpp), on Windows, Mac and Linux:
+    File > Open, or drag an .rpp onto Shed   opens it as a new project.
+    Songs menu > Import Reaper session       adds it to the open project.
+    Songs menu > Export Reaper session       writes an .rpp and copies the audio into a
+                                             Media folder next to it, so the folder
+                                             opens on any computer.
+    Paths from another OS are converted. If audio is still missing, "Locate folder..."
+    searches a folder (and its subfolders) for it by name. Tempo changes and regions
+    come across; effects, automation and MIDI items don't.
 
   Tempo and MIDI lines in Songs & markers are typed as text, one per line:
       Tempo    bar  bpm  signature     1  190  4/4     33  200  4/4

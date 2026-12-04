@@ -1,5 +1,6 @@
 #include "Theme.h"
 #include "ArrangeView.h"
+#include "RegionsEditor.h"
 
 using namespace juce;
 
@@ -114,7 +115,7 @@ public:
         g.setColour (Colours::black.withAlpha (0.5f));
         g.drawHorizontalLine (getHeight() - 1, 0.0f, (float) getWidth());
 
-        g.setColour (Colours::grey.withAlpha (0.7f));
+        g.setColour (shedtheme::dim());
         g.setFont (11.0f);
         g.drawText (t.type == TrackType::Audio ? "AUDIO" : "MIDI", 10, getHeight() - 22, 40, 14, Justification::left);
 
@@ -156,7 +157,7 @@ public:
         {
             PopupMenu m;
             m.addItem (1, "Rename");
-            m.addItem (3, t.type == TrackType::Audio ? "Shed Live output..." : "Shed Live MIDI channel...");
+            m.addItem (3, t.type == TrackType::Audio ? "Shed Live output..." : "Shed Live MIDI channel and device...");
             m.addSeparator();
             m.addItem (2, "Delete track");
             m.showMenuAsync (PopupMenu::Options(), [safe = SafePointer<TrackHeader> (this)] (int r)
@@ -178,6 +179,17 @@ public:
                                          : "MIDI channel (1-16) for this track's notes when exporting to Shed Live.",
                                    MessageBoxIconType::NoIcon);
         w->addTextEditor ("v", audio ? t.liveOut : String (t.midiChannel), "");
+        if (! audio)
+        {
+            StringArray devs { "Shed Live default (Settings > MIDI out)" };
+            for (auto& d : MidiOutput::getAvailableDevices()) devs.add (d.name);
+            if (t.liveMidiDevice.isNotEmpty() && ! devs.contains (t.liveMidiDevice)) devs.add (t.liveMidiDevice);
+            w->addComboBox ("dev", devs, "MIDI device in Shed Live (this computer's devices; type-in names must match the show computer)");
+            auto* cb = w->getComboBoxComponent ("dev");
+            cb->setEditableText (true);
+            if (t.liveMidiDevice.isEmpty()) cb->setSelectedItemIndex (0, dontSendNotification);
+            else cb->setText (t.liveMidiDevice, dontSendNotification);
+        }
         w->addButton ("OK", 1, KeyPress (KeyPress::returnKey));
         w->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
         w->enterModalState (true, ModalCallbackFunction::create ([safe = SafePointer<TrackHeader> (this), w] (int r)
@@ -186,7 +198,12 @@ public:
             {
                 const auto v = w->getTextEditorContents ("v").trim();
                 if (safe->t.type == TrackType::Audio) safe->t.liveOut = v;
-                else safe->t.midiChannel = jlimit (1, 16, v.getIntValue());
+                else
+                {
+                    safe->t.midiChannel = jlimit (1, 16, v.getIntValue());
+                    auto* cb = w->getComboBoxComponent ("dev");
+                    safe->t.liveMidiDevice = cb->getSelectedItemIndex() == 0 ? String() : cb->getText().trim();
+                }
             }
             delete w;
         }), false);
@@ -269,18 +286,35 @@ public:
 };
 
 //==============================================================================
+// The ruler: Songs (regions) / Markers / Tempo rows above the bar numbers.
+//   Songs row:   drag on empty space to make a song, drag a song to move it, drag its edges to resize,
+//                double-click to edit, right-click for rename / delete.
+//   Markers row: double-click inside a song to add one, drag to move (whole bars, Shift = free),
+//                right-click to rename, make vamp, delete.
+//   Tempo row:   double-click inside a song to add a tempo / time-signature change on that bar,
+//                right-click a change to edit or delete it.
+//   Bars row:    click or drag to move the playhead.
 class RulerBar : public Component
 {
 public:
     RulerBar (ArrangeView& av, Engine& e) : view (av), engine (e) {}
 
+    static constexpr int songsBottom = 16, markersBottom = 32, tempoBottom = 46;
+    enum Row { Songs, Markers, Tempo, Bars };
+    static Row rowAt (int y) { return y < songsBottom ? Songs : y < markersBottom ? Markers : y < tempoBottom ? Tempo : Bars; }
+
     void paint (Graphics& g) override
     {
         g.fillAll (shedtheme::ruler());
+        const auto line = shedtheme::text().withAlpha (0.12f);
+        g.setColour (line);
+        for (int y : { songsBottom, markersBottom, tempoBottom })
+            g.drawHorizontalLine (y, 0.0f, (float) getWidth());
+
+        // bar numbers
         const double ppb = view.pixelsPerBeat;
         int barStep = 1;
         while (barStep * 4 * ppb < 60.0) barStep *= 2;
-
         const int firstBar = (int) std::floor (view.scrollBeats / 4.0);
         g.setFont (11.0f);
         for (int bar = firstBar; ; ++bar)
@@ -290,51 +324,245 @@ public:
             if (bar < 0) continue;
             if (bar % barStep == 0)
             {
-                g.setColour (Colours::grey);
-                g.drawVerticalLine ((int) x, 8.0f, (float) getHeight());
+                g.setColour (shedtheme::dim());
+                g.drawVerticalLine ((int) x, (float) tempoBottom + 4, (float) getHeight());
                 g.setColour (shedtheme::text());
-                g.drawText (String (bar + 1), (int) x + 3, 2, 40, 14, Justification::left);
+                g.drawText (String (bar + 1), (int) x + 3, tempoBottom + 1, 40, 14, Justification::left);
             }
             else if (ppb * 4 > 8)
             {
-                g.setColour (Colours::grey.withAlpha (0.4f));
-                g.drawVerticalLine ((int) x, 16.0f, (float) getHeight());
+                g.setColour (shedtheme::dim().withAlpha (0.4f));
+                g.drawVerticalLine ((int) x, (float) tempoBottom + 10, (float) getHeight());
             }
         }
 
-        // regions (songs) and their markers
-        for (auto& r : engine.getRegions())
+        auto& regions = engine.getRegions();
+        for (int i = 0; i < (int) regions.size(); ++i)
         {
-            const double x0 = view.beatToX (engine.secondsToBeats (r.startSec));
-            const double endSec = r.endSec > r.startSec ? r.endSec : engine.getProjectEndSeconds();
-            const double x1 = view.beatToX (engine.secondsToBeats (endSec));
+            auto& r = regions[(size_t) i];
+            const double x0 = secToX (r.startSec), x1 = secToX (endOf (r));
             if (x1 < 0 || x0 > getWidth()) continue;
-            g.setColour (Colour (0xffff7a1a).withAlpha (0.28f));
-            g.fillRect ((float) x0, 0.0f, (float) jmax (2.0, x1 - x0), 9.0f);
-            g.setColour (Colour (0xffff7a1a));
+            const bool sel = i == dragRegion;
+            g.setColour (shedtheme::accent().withAlpha (sel ? 0.55f : 0.32f));
+            g.fillRect ((float) x0, 1.0f, (float) jmax (3.0, x1 - x0), (float) songsBottom - 2);
+            g.setColour (shedtheme::accent());
             g.fillRect ((float) x0, 0.0f, 2.0f, (float) getHeight());
-            g.setFont (10.0f);
-            g.drawText (r.name, (int) x0 + 4, 0, (int) jmax (30.0, x1 - x0), 9, Justification::left);
+            g.fillRect ((float) x1 - 1, 0.0f, 1.0f, (float) songsBottom);
+            g.setColour (shedtheme::text());
+            g.setFont (11.0f);
+            g.drawText (r.name, (int) x0 + 5, 1, (int) jmax (20.0, x1 - x0 - 8), songsBottom - 2, Justification::centredLeft, true);
+
             for (auto& m : r.markers)
             {
-                const double mx = view.beatToX (engine.secondsToBeats (r.startSec + r.barToSec (m.bar)));
-                if (mx < 0 || mx > getWidth()) continue;
-                g.setColour (Colour (0xff3ec7ff));
-                g.fillRect ((float) mx, 9.0f, 1.5f, (float) getHeight() - 9.0f);
-                g.setFont (10.0f);
-                g.drawText (m.name, (int) mx + 3, 11, 90, 11, Justification::left);
+                const double mx = secToX (r.startSec + r.barToSec (m.bar));
+                if (mx < -100 || mx > getWidth()) continue;
+                g.setColour (m.vamp ? Colour (0xffd45cff) : Colour (0xff3ec7ff));
+                g.fillRect ((float) mx, (float) songsBottom, 2.0f, (float) (markersBottom - songsBottom));
+                g.setColour (shedtheme::text());
+                g.setFont (10.5f);
+                g.drawText (m.name + (m.vamp ? " (vamp)" : ""), (int) mx + 4, songsBottom + 1, 120, markersBottom - songsBottom - 2,
+                            Justification::centredLeft, true);
             }
+
+            for (auto& s : r.tempo)
+            {
+                const double tx = secToX (r.startSec + r.barToSec (s.bar));
+                if (tx < -100 || tx > getWidth()) continue;
+                g.setColour (Colour (0xff3ddc84));
+                g.fillRect ((float) tx, (float) markersBottom, 2.0f, (float) (tempoBottom - markersBottom));
+                g.setColour (shedtheme::text());
+                g.setFont (10.5f);
+                g.drawText (String (s.bpm, s.bpm == std::floor (s.bpm) ? 0 : 2) + "  " + String (s.num) + "/" + String (s.den),
+                            (int) tx + 4, markersBottom, 90, tempoBottom - markersBottom, Justification::centredLeft, true);
+            }
+        }
+
+        // a song being drawn
+        if (drawing)
+        {
+            g.setColour (shedtheme::accent().withAlpha (0.4f));
+            const double a = secToX (jmin (drawA, drawB)), b = secToX (jmax (drawA, drawB));
+            g.fillRect ((float) a, 1.0f, (float) (b - a), (float) songsBottom - 2);
         }
 
         const double px = view.beatToX (engine.secondsToBeats (engine.getPlayPosition() / engine.getSampleRate()));
         Path tri;
-        tri.addTriangle ((float) px - 6, 10.0f, (float) px + 6, 10.0f, (float) px, (float) getHeight());
+        tri.addTriangle ((float) px - 6, (float) tempoBottom + 2, (float) px + 6, (float) tempoBottom + 2, (float) px, (float) getHeight());
         g.setColour (Colour (0xffff5050));
         g.fillPath (tri);
     }
 
-    void mouseDown (const MouseEvent& e) override { mouseDrag (e); }
+    //==========================================================================
+    void mouseDown (const MouseEvent& e) override
+    {
+        mode = None;
+        drawing = false;
+        dragRegion = -1;
+        downRow = rowAt (e.y);
+        if (downRow == Bars) { mode = Seek; seek (e); return; }
+
+        const int ri = regionAtX (e.x);
+        if (e.mods.isPopupMenu()) { popup (e, ri); return; }
+
+        if (downRow == Songs)
+        {
+            if (ri >= 0)
+            {
+                auto& r = engine.getRegions()[(size_t) ri];
+                const double x0 = secToX (r.startSec), x1 = secToX (endOf (r));
+                dragRegion = ri;
+                origStart = r.startSec;
+                origEnd = endOf (r);
+                mode = std::abs (e.x - x0) <= 5 ? MoveStart : std::abs (e.x - x1) <= 5 ? MoveEnd : MoveRegion;
+            }
+            else
+            {
+                mode = DrawRegion;
+                drawing = true;
+                drawA = drawB = snapSec (xToSec (e.x), e.mods.isShiftDown());
+            }
+        }
+        else if (downRow == Markers && ri >= 0)
+        {
+            auto& r = engine.getRegions()[(size_t) ri];
+            for (int k = 0; k < (int) r.markers.size(); ++k)
+                if (std::abs (secToX (r.startSec + r.barToSec (r.markers[(size_t) k].bar)) - e.x) <= 5)
+                {
+                    mode = MoveMarker;
+                    dragRegion = ri;
+                    dragIndex = k;
+                    break;
+                }
+        }
+        repaint();
+    }
+
     void mouseDrag (const MouseEvent& e) override
+    {
+        const bool free = e.mods.isShiftDown();
+        auto& regions = engine.getRegions();
+        switch (mode)
+        {
+            case Seek: seek (e); return;
+            case DrawRegion:
+                drawB = snapSec (xToSec (e.x), free);
+                break;
+            case MoveRegion:
+            case MoveStart:
+            case MoveEnd:
+            {
+                if (dragRegion < 0 || dragRegion >= (int) regions.size()) return;
+                auto& r = regions[(size_t) dragRegion];
+                const double delta = xToSec (e.x) - xToSec (e.getMouseDownX());
+                if (mode == MoveRegion)
+                {
+                    const double s = jmax (0.0, snapSec (origStart + delta, free));
+                    r.startSec = s;
+                    r.endSec = s + (origEnd - origStart);
+                }
+                else if (mode == MoveStart)
+                {
+                    r.startSec = jlimit (0.0, origEnd - 0.1, snapSec (origStart + delta, free));
+                    r.endSec = origEnd;
+                }
+                else
+                    r.endSec = jmax (r.startSec + 0.1, snapSec (origEnd + delta, free));
+                break;
+            }
+            case MoveMarker:
+            {
+                if (dragRegion < 0 || dragRegion >= (int) regions.size()) return;
+                auto& r = regions[(size_t) dragRegion];
+                if (dragIndex < 0 || dragIndex >= (int) r.markers.size()) return;
+                double bar = r.secToBar (xToSec (e.x) - r.startSec);
+                bar = free ? std::round (bar * 100.0) / 100.0 : std::round (bar);
+                r.markers[(size_t) dragIndex].bar = jmax (1.0, bar);
+                break;
+            }
+            default: return;
+        }
+        changed (false);
+    }
+
+    void mouseUp (const MouseEvent&) override
+    {
+        auto& regions = engine.getRegions();
+        if (mode == DrawRegion && drawing)
+        {
+            drawing = false;
+            const double a = jmin (drawA, drawB), b = jmax (drawA, drawB);
+            if (b - a > 0.2)
+            {
+                Region r;
+                r.name = "Song " + String ((int) regions.size() + 1);
+                r.startSec = a;
+                r.endSec = b;
+                r.tempo[0].bpm = engine.getBpm();
+                regions.push_back (r);
+                sortRegions();
+            }
+        }
+        if (mode == MoveMarker && dragRegion >= 0 && dragRegion < (int) regions.size())
+        {
+            auto& ms = regions[(size_t) dragRegion].markers;
+            std::sort (ms.begin(), ms.end(), [] (auto& x, auto& y) { return x.bar < y.bar; });
+        }
+        if (mode == MoveRegion || mode == MoveStart || mode == MoveEnd) sortRegions();
+        const bool edited = mode != Seek && mode != None;
+        mode = None;
+        dragRegion = -1;
+        if (edited) changed (true);
+        repaint();
+    }
+
+    void mouseDoubleClick (const MouseEvent& e) override
+    {
+        const int ri = regionAtX (e.x);
+        const auto row = rowAt (e.y);
+        if (row == Songs && ri >= 0) { RegionsEditor::openWindow (engine, ri); return; }
+        if (ri < 0) return;
+        auto& r = engine.getRegions()[(size_t) ri];
+        const double bar = r.secToBar (xToSec (e.x) - r.startSec);
+        if (row == Markers)
+        {
+            r.markers.push_back ({ jmax (1.0, std::round (bar)), "Section " + String ((int) r.markers.size() + 1), false });
+            std::sort (r.markers.begin(), r.markers.end(), [] (auto& x, auto& y) { return x.bar < y.bar; });
+            changed (true);
+        }
+        else if (row == Tempo)
+            editTempo (ri, jmax (1, (int) std::lround (bar)));
+    }
+
+private:
+    enum Mode { None, Seek, DrawRegion, MoveRegion, MoveStart, MoveEnd, MoveMarker };
+
+    double xToSec (double x) const { return engine.beatsToSeconds (jmax (0.0, view.xToBeat (x))); }
+    double secToX (double s) const { return view.beatToX (engine.secondsToBeats (s)); }
+    double endOf (const Region& r) const { return r.endSec > r.startSec ? r.endSec : jmax (r.startSec + 1.0, engine.getProjectEndSeconds()); }
+    double snapSec (double s, bool free) const
+    {
+        if (free) return jmax (0.0, s);
+        return engine.beatsToSeconds (view.snapBeat (engine.secondsToBeats (jmax (0.0, s)), true));
+    }
+
+    int regionAtX (int x) const
+    {
+        auto& rs = engine.getRegions();
+        for (int i = (int) rs.size() - 1; i >= 0; --i)
+        {
+            const double x0 = secToX (rs[(size_t) i].startSec), x1 = secToX (endOf (rs[(size_t) i]));
+            if (x >= x0 - 5 && x <= x1 + 5) return i;
+        }
+        return -1;
+    }
+
+    void sortRegions()
+    {
+        auto& rs = engine.getRegions();
+        std::stable_sort (rs.begin(), rs.end(), [] (auto& a, auto& b) { return a.startSec < b.startSec; });
+    }
+
+    void seek (const MouseEvent& e)
     {
         if (engine.isRecording()) return;
         double beat = jmax (0.0, view.xToBeat (e.x));
@@ -343,8 +571,177 @@ public:
         view.repaint();
     }
 
+    void changed (bool final)
+    {
+        repaint();
+        if (final)
+        {
+            engine.sendChangeMessage();
+            RegionsEditor::refresh();
+        }
+    }
+
+    // ---- dialogs and menus ----
+    void askText (const String& title, const String& label, const String& value, std::function<void (String)> done)
+    {
+        auto* w = new AlertWindow (title, {}, MessageBoxIconType::NoIcon);
+        w->addTextEditor ("v", value, label);
+        w->addButton ("OK", 1, KeyPress (KeyPress::returnKey));
+        w->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+        w->enterModalState (true, ModalCallbackFunction::create ([w, done] (int r)
+        {
+            if (r == 1) done (w->getTextEditorContents ("v").trim());
+            delete w;
+        }), false);
+    }
+
+    void editTempo (int ri, int bar)
+    {
+        auto& r = engine.getRegions()[(size_t) ri];
+        shedlive::TempoSegment cur = r.tempo.front();
+        for (auto& s : r.tempo) if (s.bar <= bar) cur = s;
+        const auto value = String (cur.bpm, cur.bpm == std::floor (cur.bpm) ? 0 : 3) + " " + String (cur.num) + "/" + String (cur.den);
+        SafePointer<RulerBar> safe (this);
+        askText ("Tempo change at bar " + String (bar), "bpm and time signature, e.g. 200 4/4 or 66 6/8", value,
+                 [safe, ri, bar] (String v)
+        {
+            if (safe == nullptr || ri >= (int) safe->engine.getRegions().size() || v.isEmpty()) return;
+            auto& r = safe->engine.getRegions()[(size_t) ri];
+            auto parsed = songmap::tempoFromText (String (bar) + " " + v).front();
+            parsed.bar = bar;
+            bool replaced = false;
+            for (auto& s : r.tempo) if (s.bar == bar) { s = parsed; replaced = true; }
+            if (! replaced) r.tempo.push_back (parsed);
+            std::sort (r.tempo.begin(), r.tempo.end(), [] (auto& a, auto& b) { return a.bar < b.bar; });
+            r.tempo.front().bar = 1;
+            safe->changed (true);
+        });
+    }
+
+    void popup (const MouseEvent& e, int ri)
+    {
+        PopupMenu m;
+        auto& rs = engine.getRegions();
+        const auto row = rowAt (e.y);
+        SafePointer<RulerBar> safe (this);
+        const int x = e.x;
+
+        if (ri < 0)
+        {
+            m.addItem ("New song here (or drag in the Songs row)", [safe, x]
+            {
+                if (safe == nullptr) return;
+                Region r;
+                r.name = "Song " + String ((int) safe->engine.getRegions().size() + 1);
+                r.startSec = safe->snapSec (safe->xToSec (x), false);
+                r.tempo[0].bpm = safe->engine.getBpm();
+                safe->engine.getRegions().push_back (r);
+                safe->sortRegions();
+                safe->changed (true);
+            });
+            m.showMenuAsync (PopupMenu::Options());
+            return;
+        }
+
+        auto& r = rs[(size_t) ri];
+        int markerIdx = -1, tempoIdx = -1;
+        for (int k = 0; k < (int) r.markers.size(); ++k)
+            if (std::abs (secToX (r.startSec + r.barToSec (r.markers[(size_t) k].bar)) - x) <= 6) markerIdx = k;
+        for (int k = 0; k < (int) r.tempo.size(); ++k)
+            if (std::abs (secToX (r.startSec + r.barToSec (r.tempo[(size_t) k].bar)) - x) <= 40) tempoIdx = k;
+
+        if (row == Markers && markerIdx >= 0)
+        {
+            const auto& mk = r.markers[(size_t) markerIdx];
+            m.addSectionHeader ("Marker: " + mk.name);
+            m.addItem ("Rename...", [safe, ri, markerIdx, name = mk.name]
+            {
+                if (safe == nullptr) return;
+                safe->askText ("Rename marker", "Name", name, [safe, ri, markerIdx] (String v)
+                {
+                    if (safe == nullptr || v.isEmpty()) return;
+                    auto& rr = safe->engine.getRegions();
+                    if (ri < (int) rr.size() && markerIdx < (int) rr[(size_t) ri].markers.size())
+                        rr[(size_t) ri].markers[(size_t) markerIdx].name = v;
+                    safe->changed (true);
+                });
+            });
+            m.addItem ("Vamp (loop until Continue)", true, mk.vamp, [safe, ri, markerIdx]
+            {
+                if (safe == nullptr) return;
+                auto& mm = safe->engine.getRegions()[(size_t) ri].markers[(size_t) markerIdx];
+                mm.vamp = ! mm.vamp;
+                safe->changed (true);
+            });
+            m.addItem ("Delete marker", [safe, ri, markerIdx]
+            {
+                if (safe == nullptr) return;
+                auto& ms = safe->engine.getRegions()[(size_t) ri].markers;
+                ms.erase (ms.begin() + markerIdx);
+                safe->changed (true);
+            });
+        }
+        else if (row == Tempo)
+        {
+            const double bar = r.secToBar (xToSec (x) - r.startSec);
+            const int clickedBar = jmax (1, (int) std::lround (bar));
+            if (tempoIdx >= 0)
+            {
+                const int tb = r.tempo[(size_t) tempoIdx].bar;
+                m.addItem ("Edit tempo at bar " + String (tb) + "...", [safe, ri, tb] { if (safe != nullptr) safe->editTempo (ri, tb); });
+                if (tb > 1)
+                    m.addItem ("Delete tempo change", [safe, ri, tempoIdx]
+                    {
+                        if (safe == nullptr) return;
+                        auto& ts = safe->engine.getRegions()[(size_t) ri].tempo;
+                        if (tempoIdx < (int) ts.size()) ts.erase (ts.begin() + tempoIdx);
+                        safe->changed (true);
+                    });
+            }
+            m.addItem ("Add tempo change at bar " + String (clickedBar) + "...", [safe, ri, clickedBar] { if (safe != nullptr) safe->editTempo (ri, clickedBar); });
+        }
+        else
+        {
+            m.addSectionHeader ("Song: " + r.name);
+            m.addItem ("Rename...", [safe, ri, name = r.name]
+            {
+                if (safe == nullptr) return;
+                safe->askText ("Rename song", "Name", name, [safe, ri] (String v)
+                {
+                    if (safe == nullptr || v.isEmpty() || ri >= (int) safe->engine.getRegions().size()) return;
+                    safe->engine.getRegions()[(size_t) ri].name = v;
+                    safe->changed (true);
+                });
+            });
+            m.addItem ("Add marker here", [safe, ri, x]
+            {
+                if (safe == nullptr) return;
+                auto& rr = safe->engine.getRegions()[(size_t) ri];
+                const double b = std::round (rr.secToBar (safe->xToSec (x) - rr.startSec));
+                rr.markers.push_back ({ jmax (1.0, b), "Section " + String ((int) rr.markers.size() + 1), false });
+                std::sort (rr.markers.begin(), rr.markers.end(), [] (auto& p, auto& q) { return p.bar < q.bar; });
+                safe->changed (true);
+            });
+            m.addItem ("Songs & markers...", [safe, ri] { if (safe != nullptr) RegionsEditor::openWindow (safe->engine, ri); });
+            m.addSeparator();
+            m.addItem ("Delete song", [safe, ri]
+            {
+                if (safe == nullptr) return;
+                auto& rr = safe->engine.getRegions();
+                if (ri < (int) rr.size()) rr.erase (rr.begin() + ri);
+                safe->changed (true);
+            });
+        }
+        m.showMenuAsync (PopupMenu::Options());
+    }
+
     ArrangeView& view;
     Engine& engine;
+    Mode mode = None;
+    Row downRow = Bars;
+    int dragRegion = -1, dragIndex = -1;
+    double origStart = 0, origEnd = 0, drawA = 0, drawB = 0;
+    bool drawing = false;
 };
 
 //==============================================================================
@@ -434,6 +831,21 @@ public:
             g.drawVerticalLine ((int) x, 0.0f, (float) contentBottom);
         }
 
+        // the chosen grid division, when there's room to draw it
+        if (view.gridDiv > 0.0 && view.gridDiv < 4.0 && view.gridDiv * ppb >= 6.0)
+        {
+            g.setColour (shedtheme::text().withAlpha (0.035f));
+            const double startB = std::floor (view.scrollBeats / view.gridDiv) * view.gridDiv;
+            for (int k = 0; ; ++k)
+            {
+                const double b = startB + k * view.gridDiv;
+                const double x = view.beatToX (b);
+                if (x > getWidth()) break;
+                if (std::abs (b - std::round (b)) < 1.0e-6) continue;   // beat lines already drawn
+                g.drawVerticalLine ((int) x, 0.0f, (float) contentBottom);
+            }
+        }
+
         // clips
         for (int i = 0; i < tracks.size(); ++i)
         {
@@ -468,7 +880,7 @@ public:
 
         if (tracks.isEmpty())
         {
-            g.setColour (Colours::grey);
+            g.setColour (shedtheme::dim());
             g.setFont (16.0f);
             g.drawText ("Add a track from the Track menu (Ctrl+T audio, Ctrl+M MIDI), or drop audio files here.",
                         getLocalBounds(), Justification::centred);
@@ -478,11 +890,11 @@ public:
     void drawClipFrame (Graphics& g, Rectangle<float> r, Colour col, bool selected, const String& label)
     {
         g.setColour (col.withAlpha (0.35f));
-        g.fillRoundedRectangle (r, 4.0f);
+        g.fillRoundedRectangle (r, 2.0f);
         g.setColour (col.withAlpha (0.85f));
-        g.fillRoundedRectangle (r.withHeight (15.0f), 4.0f);
-        g.setColour (selected ? Colours::white : col.brighter (0.3f));
-        g.drawRoundedRectangle (r, 4.0f, selected ? 2.0f : 1.0f);
+        g.fillRoundedRectangle (r.withHeight (15.0f), 2.0f);
+        g.setColour (selected ? shedtheme::text() : col.brighter (0.3f));
+        g.drawRoundedRectangle (r, 2.0f, selected ? 2.0f : 1.0f);
         g.setColour (Colours::black);
         g.setFont (11.0f);
         g.drawText (label, r.withHeight (15.0f).reduced (4.0f, 0.0f).toNearestInt(), Justification::centredLeft, true);
@@ -816,11 +1228,17 @@ void ArrangeView::resized()
 void ArrangeView::paint (Graphics& g)
 {
     g.fillAll (shedtheme::panel());
-    g.setColour (Colour (0xff1f1f23));
+    g.setColour (shedtheme::ruler());
     g.fillRect (0, 0, headerWidth, rulerHeight);
-    g.setColour (Colours::grey);
-    g.setFont (11.0f);
-    g.drawText ("TRACKS", 10, 0, 100, rulerHeight, Justification::centredLeft);
+    g.setColour (shedtheme::dim());
+    g.setFont (10.5f);
+    g.drawText ("SONGS", 10, 0, 120, 16, Justification::centredLeft);
+    g.drawText ("MARKERS", 10, 16, 120, 16, Justification::centredLeft);
+    g.drawText ("TEMPO", 10, 32, 120, 14, Justification::centredLeft);
+    g.drawText ("TRACKS", 10, 46, 120, rulerHeight - 46, Justification::centredLeft);
+    g.setColour (shedtheme::text().withAlpha (0.12f));
+    for (int y : { 16, 32, 46 }) g.drawHorizontalLine (y, 0.0f, (float) headerWidth);
+    g.drawVerticalLine (headerWidth - 1, 0.0f, (float) rulerHeight);
 }
 
 void ArrangeView::updateScrollBars()
@@ -878,6 +1296,7 @@ void ArrangeView::zoomBy (double factor, int anchorX)
 double ArrangeView::snapBeat (double b, bool force) const
 {
     if (! snapEnabled && ! force) return b;
+    if (gridDiv > 0.0) return std::round (b / gridDiv) * gridDiv;
     double grid = 1.0;
     if (pixelsPerBeat > 80) grid = 0.25;
     else if (pixelsPerBeat > 40) grid = 0.5;

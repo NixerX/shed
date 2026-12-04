@@ -1029,6 +1029,7 @@ std::unique_ptr<XmlElement> Engine::saveProject() const
         te->setAttribute ("input", t->inputChannel);
         te->setAttribute ("liveOut", t->liveOut);
         te->setAttribute ("midiCh", t->midiChannel);
+        te->setAttribute ("liveMidiDev", t->liveMidiDevice);
 
         for (auto& slot : t->plugins)
         {
@@ -1099,6 +1100,7 @@ bool Engine::loadProject (const XmlElement& xml, StringArray& problems)
             t->inputChannel = te->getIntAttribute ("input", -1);
             t->liveOut = te->getStringAttribute ("liveOut");
             t->midiChannel = juce::jlimit (1, 16, te->getIntAttribute ("midiCh", 1));
+            t->liveMidiDevice = te->getStringAttribute ("liveMidiDev");
         }
 
         for (auto* pe : te->getChildWithTagNameIterator ("Plugin"))

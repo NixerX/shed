@@ -236,10 +236,31 @@ public:
 
 namespace { Component::SafePointer<DocumentWindow> openWin; }
 
-void RegionsEditor::openWindow (Engine& e)
+void RegionsEditor::openWindow (Engine& e, int selectRegion)
 {
-    if (openWin != nullptr) { openWin->toFront (true); return; }
-    openWin = new EditorWindow (e);
+    if (openWin == nullptr) openWin = new EditorWindow (e);
+    else openWin->toFront (true);
+    if (auto* ed = dynamic_cast<RegionsEditor*> (openWin->getContentComponent()))
+    {
+        ed->list.updateContent();
+        if (selectRegion >= 0) ed->list.selectRow (selectRegion);
+        ed->show();
+    }
+}
+
+void RegionsEditor::refresh()
+{
+    if (openWin != nullptr)
+        if (auto* ed = dynamic_cast<RegionsEditor*> (openWin->getContentComponent()))
+            ed->reloadFromEngine();
+}
+
+void RegionsEditor::reloadFromEngine()
+{
+    list.updateContent();
+    if (list.getSelectedRow() >= getNumRows()) list.selectRow (getNumRows() - 1);
+    list.repaint();
+    show();
 }
 
 void RegionsEditor::closeWindow() { if (openWin != nullptr) delete openWin.getComponent(); }

@@ -60,6 +60,7 @@ struct Track
     int inputChannel = -1;     // -1 = stereo 1/2, otherwise mono channel index
     juce::String liveOut;      // Shed Live output for this track's stem, e.g. "1-2" or "17" (empty = automatic)
     int midiChannel = 1;       // channel used when this MIDI track is exported to Shed Live
+    juce::String liveMidiDevice; // Shed Live MIDI output for that channel (empty = Shed Live's default)
 
     juce::OwnedArray<AudioClip> audioClips;
     juce::OwnedArray<MidiClip> midiClips;

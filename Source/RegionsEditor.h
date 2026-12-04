@@ -11,8 +11,10 @@ public:
     ~RegionsEditor() override;
 
     // Opens the editor in its own window (deletes itself when closed).
-    static void openWindow (Engine&);
+    static void openWindow (Engine&, int selectRegion = -1);
     static void closeWindow();
+    static void refresh();   // after regions change elsewhere (the timeline)
+    void reloadFromEngine();
 
     void resized() override;
     void paint (juce::Graphics&) override;

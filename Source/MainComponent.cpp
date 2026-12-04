@@ -14,7 +14,7 @@ enum MenuIds
     idAudioSettings = 40, idPluginManager, idLamePath,
     idShortcuts = 50,
     idRegions = 60, idNewSong, idLiveExport, idLiveImport, idReaperImport, idReaperExport,
-    idThemeSystem = 70, idThemeDark, idThemeLight
+    idThemeSystem = 70, idThemeDark, idThemeLight, idAbout = 80
 };
 
 //==============================================================================
@@ -138,10 +138,23 @@ MainComponent::MainComponent (ApplicationProperties& props) : appProps (props), 
     clickB.setClickingTogglesState (true);
     snapB.setClickingTogglesState (true);
     snapB.setToggleState (true, dontSendNotification);
+    gridBox.addItemList ({ "Grid: auto", "Bar", "1/4", "1/8", "1/16", "1/32", "1/4 T", "1/8 T", "1/16 T" }, 1);
+    gridBox.setTooltip ("Grid division for snapping and grid lines");
+    gridBox.onChange = [this]
+    {
+        static const double divs[] = { 0.0, 4.0, 1.0, 0.5, 0.25, 0.125, 2.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0 };
+        const int i = jlimit (0, 8, gridBox.getSelectedId() - 1);
+        arrange.gridDiv = divs[i];
+        appProps.getUserSettings()->setValue ("grid", i);
+        arrange.repaint();
+    };
+    gridBox.setSelectedId (appProps.getUserSettings()->getIntValue ("grid", 0) + 1, sendNotificationSync);
+    gridBox.setWantsKeyboardFocus (false);
+    addAndMakeVisible (gridBox);
     recB.setColour (TextButton::buttonOnColourId, Colours::red);
     playB.setColour (TextButton::buttonOnColourId, Colour (0xff2e8b57));
-    clickB.setColour (TextButton::buttonOnColourId, Colour (0xff3a6fd9));
-    snapB.setColour (TextButton::buttonOnColourId, Colour (0xff3a6fd9));
+    clickB.setColour (TextButton::buttonOnColourId, shedtheme::accent());
+    snapB.setColour (TextButton::buttonOnColourId, shedtheme::accent());
 
     timeLabel.setFont (FontOptions (Font::getDefaultMonospacedFontName(), 18.0f, Font::bold));
     timeLabel.setColour (Label::textColourId, Colour (0xff8fe388));
@@ -175,7 +188,7 @@ MainComponent::MainComponent (ApplicationProperties& props) : appProps (props), 
     addAndMakeVisible (masterSlider);
 
     cpuLabel.setFont (FontOptions (11.0f));
-    cpuLabel.setColour (Label::textColourId, Colours::grey);
+    cpuLabel.setColour (Label::textColourId, shedtheme::dim());
     addAndMakeVisible (cpuLabel);
 
     arrange.onOpenPianoRoll = [this] (MidiClip* c) { openPianoRoll (c); };
@@ -233,6 +246,8 @@ void MainComponent::resized()
     clickB.setBounds (bar.removeFromLeft (56));
     bar.removeFromLeft (4);
     snapB.setBounds (bar.removeFromLeft (56));
+    bar.removeFromLeft (4);
+    gridBox.setBounds (bar.removeFromLeft (104).reduced (0, 2));
 
     bar.removeFromRight (30); // master meter, painted
     masterSlider.setBounds (bar.removeFromRight (150));
@@ -415,6 +430,7 @@ PopupMenu MainComponent::getMenuForIndex (int index, const String&)
     else if (index == 5)
     {
         m.addItem (idShortcuts, "Keyboard shortcuts");
+        m.addItem (idAbout, "About Shed");
     }
     return m;
 }
@@ -442,6 +458,10 @@ void MainComponent::menuItemSelected (int id, int)
         case idPluginManager: showPluginManager(); break;
         case idLamePath:      chooseLamePath(); break;
         case idShortcuts:     showShortcuts(); break;
+        case idAbout:
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "About Shed",
+                "Shed " JUCE_APPLICATION_VERSION_STRING "\nA small DAW that pairs with Shed Live.\nGPLv3 - github.com/NixerX/shed");
+            break;
         case idRegions:       RegionsEditor::openWindow (engine); break;
         case idNewSong:       newSongHere(); break;
         case idLiveExport:    showLiveExportDialog(); break;
@@ -459,7 +479,7 @@ void MainComponent::menuItemSelected (int id, int)
 void MainComponent::updateTitle()
 {
     if (onTitleChange)
-        onTitleChange ("Shed - " + (projectFile == File() ? String ("untitled") : projectFile.getFileNameWithoutExtension()));
+        onTitleChange ("Shed " JUCE_APPLICATION_VERSION_STRING " - " + (projectFile == File() ? String ("untitled") : projectFile.getFileNameWithoutExtension()));
 }
 
 void MainComponent::confirmDiscard (std::function<void()> then)
@@ -957,8 +977,10 @@ void MainComponent::importReaper()
         auto f = fc.getResult();
         if (! f.existsAsFile()) return;
         String report;
-        const bool ok = reaper::importProject (engine, f, report);
-        AlertWindow::showMessageBoxAsync (ok ? MessageBoxIconType::InfoIcon : MessageBoxIconType::WarningIcon, "Import Reaper session", report);
+        reaperMissing.clear();
+        const bool ok = reaper::importProject (engine, f, report, &reaperMissing);
+        bpmSlider.setValue (engine.getBpm(), dontSendNotification);
+        showReaperReport ("Import Reaper session", report, ok);
     });
 }
 
@@ -969,12 +991,44 @@ void MainComponent::openReaperAsProject (const File& f)
     engine.clearProject();
     projectFile = File();
     String report;
-    const bool ok = reaper::importProject (engine, f, report);
+    reaperMissing.clear();
+    const bool ok = reaper::importProject (engine, f, report, &reaperMissing);
     bpmSlider.setValue (engine.getBpm(), dontSendNotification);
     masterSlider.setValue (0.0, dontSendNotification);
     updateTitle();
-    AlertWindow::showMessageBoxAsync (ok ? MessageBoxIconType::InfoIcon : MessageBoxIconType::WarningIcon, "Open Reaper session",
-                                      report + (ok ? "\nUse File > Save As to keep it as a Shed project." : ""));
+    showReaperReport ("Open Reaper session", report + (ok ? "\nUse File > Save As to keep it as a Shed project." : ""), ok);
+}
+
+// The import result, with "Locate folder..." while audio files are missing.
+void MainComponent::showReaperReport (const String& title, const String& text, bool ok)
+{
+    if (reaperMissing.empty())
+    {
+        AlertWindow::showMessageBoxAsync (ok ? MessageBoxIconType::InfoIcon : MessageBoxIconType::WarningIcon, title, text);
+        return;
+    }
+    dialog = std::make_unique<AlertWindow> (title, text + "\n\n" + String ((int) reaperMissing.size())
+                                            + " file(s) still missing. Locate folder... searches a folder (and its subfolders) for them by name.",
+                                            MessageBoxIconType::WarningIcon, this);
+    dialog->addButton ("Locate folder...", 1);
+    dialog->addButton ("Skip", 0, KeyPress (KeyPress::escapeKey));
+    dialog->enterModalState (true, ModalCallbackFunction::create ([this] (int r)
+    {
+        MessageManager::callAsync ([this] { dialog.reset(); });
+        if (r != 1) { reaperMissing.clear(); return; }
+        chooser = std::make_unique<FileChooser> ("Folder that has the missing audio", File::getSpecialLocation (File::userHomeDirectory));
+        chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectDirectories, [this] (const FileChooser& fc)
+        {
+            auto folder = fc.getResult();
+            if (! folder.isDirectory()) { reaperMissing.clear(); return; }
+            MouseCursor::showWaitCursor();
+            const int found = reaper::relinkMissing (engine, reaperMissing, folder);
+            MouseCursor::hideWaitCursor();
+            String msg = "Found " + String (found) + " file(s) in " + folder.getFullPathName() + ".";
+            for (auto& m : reaperMissing) msg << "\nStill missing: " << m.file;
+            showReaperReport ("Locate missing files", msg, true);
+        });
+    }));
 }
 
 void MainComponent::exportReaper()

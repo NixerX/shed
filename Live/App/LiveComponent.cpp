@@ -28,6 +28,12 @@ void applyTheme (int mode)
     }
     if (auto* v4 = dynamic_cast<juce::LookAndFeel_V4*> (&juce::LookAndFeel::getDefaultLookAndFeel()))
         v4->setColourScheme (dark ? juce::LookAndFeel_V4::getDarkColourScheme() : juce::LookAndFeel_V4::getLightColourScheme());
+    if (auto* v4 = dynamic_cast<juce::LookAndFeel_V4*> (&juce::LookAndFeel::getDefaultLookAndFeel()))
+    {
+        v4->setColour (juce::Slider::trackColourId, accent);
+        v4->setColour (juce::Slider::thumbColourId, dark ? juce::Colour (0xffd0d0d8) : juce::Colour (0xff4a4d55));
+        v4->setColour (juce::Slider::backgroundColourId, dark ? juce::Colour (0xff4a4a52) : juce::Colour (0xffb7bdc7));
+    }
 }
 
 juce::String fmtTime (double s)
@@ -656,10 +662,9 @@ public:
         clickLabel.setText ("Click output", juce::dontSendNotification);
         cueLabel.setText ("Cue output", juce::dontSendNotification);
         libLabel.setText ("Song library", juce::dontSendNotification);
-        clickOut.setText (s.getValue ("defaultClickOut", "17"), juce::dontSendNotification);
-        cueOut.setText (s.getValue ("defaultCueOut", ""), juce::dontSendNotification);
-        cueOut.setTextToShowWhenEmpty ("same as click", dim);
-        clickOut.onTextChange = cueOut.onTextChange = [this]
+        SongEditor::fillOutBox (clickOut, s.getValue ("defaultClickOut", "17"), "none");
+        SongEditor::fillOutBox (cueOut, s.getValue ("defaultCueOut", ""), "same as click");
+        clickOut.onChange = cueOut.onChange = [this]
         {
             owner.getSettings().setValue ("defaultClickOut", clickOut.getText().trim());
             owner.getSettings().setValue ("defaultCueOut", cueOut.getText().trim());
@@ -667,6 +672,41 @@ public:
         };
         addAndMakeVisible (clickOut);
         addAndMakeVisible (cueOut);
+
+        // click level for every song (added to each song's own level), and the default secondary click
+        levelLabel.setText ("Click level (all songs)", juce::dontSendNotification);
+        sec2Label.setText ("Secondary click (songs that don't set one)", juce::dontSendNotification);
+        for (auto* l : { &levelLabel, &sec2Label }) addAndMakeVisible (l);
+        SongEditor::fillOutBox (sec2Out, s.getValue ("sec2Out", ""), "same as main");
+        sec2Pattern.addItemList ({ "Auto", "1 per beat", "2 per beat", "3 per beat", "4 per beat" }, 1);
+        sec2Pattern.setSelectedId (juce::jlimit (0, 4, s.getIntValue ("sec2Subdiv", 2)) + 1, juce::dontSendNotification);
+        sec2.setToggleState (s.getBoolValue ("sec2", false), juce::dontSendNotification);
+        auto setupFader = [this] (juce::Slider& f, juce::TextEditor& box, const juce::String& key, const juce::String& def, double lo, double hi)
+        {
+            f.setRange (lo, hi, 0.1);
+            f.setDoubleClickReturnValue (true, 0.0);
+            f.setValue (owner.getSettings().getValue (key, def).getDoubleValue(), juce::dontSendNotification);
+            box.setText (juce::String (f.getValue(), 1), juce::dontSendNotification);
+            f.onValueChange = [&f, &box, this, key] { box.setText (juce::String (f.getValue(), 1), juce::dontSendNotification);
+                                                       owner.getSettings().setValue (key, f.getValue()); owner.defaultsChanged(); };
+            box.onReturnKey = box.onFocusLost = [&f, &box] { f.setValue (juce::jlimit (f.getMinimum(), f.getMaximum(), box.getText().getDoubleValue())); };
+            addAndMakeVisible (f);
+            addAndMakeVisible (box);
+        };
+        setupFader (levelFader, levelBox, "clickTrimDb", "0", -6.0, 6.0);
+        setupFader (sec2Fader, sec2Box, "sec2Db", "-12", -30.0, 6.0);
+        auto saveSec2 = [this]
+        {
+            auto& st = owner.getSettings();
+            st.setValue ("sec2", sec2.getToggleState());
+            st.setValue ("sec2Out", sec2Out.getText().trim());
+            st.setValue ("sec2Subdiv", sec2Pattern.getSelectedId() - 1);
+            owner.defaultsChanged();
+        };
+        sec2.onClick = saveSec2;
+        sec2Out.onChange = saveSec2;
+        sec2Pattern.onChange = saveSec2;
+        for (auto* c : std::initializer_list<juce::Component*> { &sec2, &sec2Out, &sec2Pattern }) addAndMakeVisible (c);
 
         countLabel.setText ("Count-in", juce::dontSendNotification);
         addAndMakeVisible (countLabel);
@@ -721,8 +761,16 @@ public:
         info.setBounds (r.removeFromTop (44));
         auto a = r.removeFromTop (34);
         clickLabel.setBounds (a.removeFromLeft (120)); clickOut.setBounds (a.removeFromLeft (100).reduced (0, 3));
+        auto lv = r.removeFromTop (34);
+        levelLabel.setBounds (lv.removeFromLeft (160)); levelFader.setBounds (lv.removeFromLeft (180).reduced (0, 3));
+        levelBox.setBounds (lv.removeFromLeft (56).reduced (0, 3));
         auto b = r.removeFromTop (34);
         cueLabel.setBounds (b.removeFromLeft (120)); cueOut.setBounds (b.removeFromLeft (100).reduced (0, 3));
+        sec2Label.setBounds (r.removeFromTop (24));
+        auto s2 = r.removeFromTop (34);
+        sec2.setBounds (s2.removeFromLeft (60)); sec2Out.setBounds (s2.removeFromLeft (100).reduced (0, 3)); s2.removeFromLeft (6);
+        sec2Fader.setBounds (s2.removeFromLeft (150).reduced (0, 3)); sec2Box.setBounds (s2.removeFromLeft (56).reduced (0, 3)); s2.removeFromLeft (6);
+        sec2Pattern.setBounds (s2.removeFromLeft (120).reduced (0, 3));
         auto ci = r.removeFromTop (34);
         countLabel.setBounds (ci.removeFromLeft (120)); countIn.setBounds (ci.removeFromLeft (120).reduced (0, 3));
         auto rr = r.removeFromTop (34);
@@ -741,7 +789,12 @@ private:
     LiveComponent& owner;
     juce::Label info, clickLabel, cueLabel, libLabel, libPath, countLabel, ringLabel, themeLabel;
     juce::ComboBox themeBox;
-    juce::TextEditor clickOut, cueOut, warn, alert;
+    juce::ComboBox clickOut, cueOut, sec2Out, sec2Pattern;
+    juce::TextEditor warn, alert, levelBox, sec2Box;
+    juce::Slider levelFader { juce::Slider::LinearHorizontal, juce::Slider::NoTextBox },
+                 sec2Fader { juce::Slider::LinearHorizontal, juce::Slider::NoTextBox };
+    juce::ToggleButton sec2 { "On" };
+    juce::Label levelLabel, sec2Label;
     juce::ComboBox countIn;
     juce::ToggleButton ram { "Load songs into RAM (instant starts, gapless jumps, no disk hiccups; uses more memory)" };
     juce::TextButton libBtn { "Choose..." };
@@ -757,7 +810,7 @@ public:
         addTab ("MIDI out", panel, new MidiOutPage (o), true);
         addTab ("Playback controller", panel, new ControllerPage (o), true);
         addTab ("Defaults", panel, new DefaultsPage (o), true);
-        setSize (680, 620);
+        setSize (700, 720);
     }
 };
 
@@ -782,6 +835,14 @@ LoadDefaults LiveComponent::readDefaults()
     d.ramPreload = s.getBoolValue ("ramPreload", true);
     d.warnSec = s.getValue ("warnSec", "30").getDoubleValue();
     d.alertSec = s.getValue ("alertSec", "10").getDoubleValue();
+    d.clickTrimDb = (float) juce::jlimit (-6.0, 6.0, s.getValue ("clickTrimDb", "0").getDoubleValue());
+    d.secondary = s.getBoolValue ("sec2", false);
+    d.outs2 = outsFromString (s.getValue ("sec2Out", ""));
+    d.gainDb2 = (float) s.getValue ("sec2Db", "-12").getDoubleValue();
+    d.subdiv2 = juce::jlimit (0, 4, s.getIntValue ("sec2Subdiv", 2));
+    d.hz2 = 800.0f;
+    if (auto* dev = deviceManager.getCurrentAudioDevice())
+        d.numOutputs = dev->getActiveOutputChannels().getHighestBit() + 1;
     return d;
 }
 
@@ -957,7 +1018,7 @@ void LiveComponent::changeListenerCallback (juce::ChangeBroadcaster*)
 {
     juce::String midi = midiSink.getMainOutput().isNotEmpty() ? midiSink.getMainOutput() : juce::String ("none");
     if (auto* d = deviceManager.getCurrentAudioDevice())
-        SongEditor::setOutputCount (d->getActiveOutputChannels().countNumberOfSetBits());
+        SongEditor::setOutputCount (d->getActiveOutputChannels().getHighestBit() + 1);
     if (auto* d = deviceManager.getCurrentAudioDevice())
         deviceLabel.setText (d->getTypeName() + ": " + d->getName() + "  |  " + juce::String (d->getActiveOutputChannels().countNumberOfSetBits())
                                  + " outs @ " + juce::String ((int) d->getCurrentSampleRate()) + " Hz  |  MIDI: " + midi,
@@ -1808,12 +1869,12 @@ void LiveComponent::showManual()
     ed->setReadOnly (true);
     ed->setScrollbarsShown (true);
     ed->setFont (juce::FontOptions (16.0f));
-    ed->setText (juce::String::fromUTF8 (BinaryData::ShedLiveManual_md, BinaryData::ShedLiveManual_mdSize));
+    ed->setText ("Shed Live version " JUCE_APPLICATION_VERSION_STRING "\n\n" + juce::String::fromUTF8 (BinaryData::ShedLiveManual_md, BinaryData::ShedLiveManual_mdSize));
     ed->setColour (juce::TextEditor::backgroundColourId, panel);
     ed->setSize (820, 700);
     juce::DialogWindow::LaunchOptions o;
     o.content.setOwned (ed);
-    o.dialogTitle = "Shed Live manual";
+    o.dialogTitle = "Shed Live " JUCE_APPLICATION_VERSION_STRING " manual";
     o.dialogBackgroundColour = bg;
     o.escapeKeyTriggersCloseButton = true;
     o.useNativeTitleBar = true;

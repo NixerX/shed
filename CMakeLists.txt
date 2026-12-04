@@ -125,6 +125,35 @@ if(SHED_BUILD_GUI)
         juce::juce_recommended_warning_flags)
 endif()
 
+if(SHED_LIVE_TOOLS AND SHED_BUILD_GUI)
+    # Headless test of Shed's Reaper import/export (run in CI)
+    juce_add_console_app(ShedRppTest PRODUCT_NAME "ShedRppTest")
+    juce_generate_juce_header(ShedRppTest)
+    target_sources(ShedRppTest PRIVATE
+        Source/Tools/RppTest.cpp
+        Source/Engine.cpp
+        Source/SongMap.cpp
+        Source/Reaper.cpp
+        Live/Core/SongFormat.cpp)
+    target_compile_definitions(ShedRppTest PRIVATE
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_PLUGINHOST_VST3=1
+        JUCE_PLUGINHOST_LV2=1
+        JUCE_PLUGINHOST_AU=1
+        JUCE_USE_LAME_AUDIO_FORMAT=1
+        JUCE_USE_FLAC=1
+        JUCE_USE_OGGVORBIS=1
+        JUCE_USE_MP3AUDIOFORMAT=1)
+    target_link_libraries(ShedRppTest PRIVATE
+        juce::juce_audio_utils
+        juce::juce_audio_processors
+        juce::juce_audio_formats
+        juce::juce_audio_devices
+        juce::juce_gui_extra
+        juce::juce_recommended_config_flags)
+endif()
+
 if(SHED_LIVE_TOOLS)
     juce_add_console_app(ShedLiveRender PRODUCT_NAME "ShedLiveRender")
     target_sources(ShedLiveRender PRIVATE ${SHEDLIVE_CORE} Live/Tools/RenderTool.cpp)

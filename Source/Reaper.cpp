@@ -60,7 +60,7 @@ File findMedia (const File& projectDir, const String& rawPath)
 
 namespace reaper
 {
-bool importProject (Engine& engine, const File& rpp, String& report)
+bool importProject (Engine& engine, const File& rpp, String& report, std::vector<MissingItem>* missingOut)
 {
     StringArray lines;
     lines.addLines (rpp.loadFileAsString());
@@ -77,8 +77,8 @@ bool importProject (Engine& engine, const File& rpp, String& report)
     StringArray stack;
     RItem* item = nullptr;
     bool hasTempoEnv = false, skippedMidi = false;
-    double envStartBpm = 0.0;
-    int envPoints = 0;
+    struct TempoPt { double sec, bpm; int num, den; };
+    std::vector<TempoPt> env;
 
     for (auto raw : lines)
     {
@@ -113,9 +113,14 @@ bool importProject (Engine& engine, const File& rpp, String& report)
 
         if (! stack.isEmpty() && stack[stack.size() - 1] == "TEMPOENVEX" && key == "PT" && tok.size() >= 3)
         {
-            // tempo envelope points: "PT <seconds> <bpm> ..."; the one at the start wins over the TEMPO line
-            if (tok[1].getDoubleValue() <= 0.001) envStartBpm = tok[2].getDoubleValue();
-            ++envPoints;
+            // tempo envelope points: "PT <seconds> <bpm> <shape> [num + den * 65536] ..."
+            TempoPt pt { tok[1].getDoubleValue(), tok[2].getDoubleValue(), 0, 0 };
+            if (tok.size() >= 5)
+            {
+                const int sig = tok[4].getIntValue();
+                if (sig > 0) { pt.num = sig & 0xffff; pt.den = (sig >> 16) & 0xffff; }
+            }
+            if (pt.bpm > 0.0) env.push_back (pt);
         }
         else if (stack.size() == 1 && key == "TEMPO" && tok.size() >= 2)
         {
@@ -148,8 +153,25 @@ bool importProject (Engine& engine, const File& rpp, String& report)
         }
     }
 
-    if (envStartBpm > 0.0) bpm = envStartBpm;
-    hasTempoEnv = envPoints > 1;
+    std::sort (env.begin(), env.end(), [] (auto& a, auto& b) { return a.sec < b.sec; });
+    // fill in "unchanged" signatures from the point before
+    {
+        int n = sigNum, d = sigDen;
+        for (auto& p : env) { if (p.num > 0 && p.den > 0) { n = p.num; d = p.den; } else { p.num = n; p.den = d; } }
+    }
+    // tempo in effect at a given time
+    auto tempoAt = [&] (double sec) -> TempoPt
+    {
+        TempoPt cur { 0.0, bpm, sigNum, sigDen };
+        for (auto& p : env) if (p.sec <= sec + 1.0e-6) cur = p; else break;
+        return cur;
+    };
+    if (! env.empty())
+    {
+        const auto first = tempoAt (0.0);
+        bpm = first.bpm; sigNum = first.num; sigDen = first.den;
+    }
+    hasTempoEnv = env.size() > 1;
     engine.setBpm (bpm);
     const auto dir = rpp.getParentDirectory();
     int clips = 0, missing = 0;
@@ -171,7 +193,14 @@ bool importProject (Engine& engine, const File& rpp, String& report)
         {
             if (it.file.isEmpty() || it.mute) continue;
             auto f = findMedia (dir, it.file);
-            if (! f.existsAsFile()) { ++missing; report << "Missing: " << it.file << "\n"; continue; }
+            if (! f.existsAsFile())
+            {
+                ++missing;
+                report << "Missing: " << it.file << "\n";
+                if (missingOut != nullptr)
+                    missingOut->push_back ({ engine.getTracks().indexOf (t), it.file, it.pos, it.len, it.soffs });
+                continue;
+            }
             String err;
             if (auto* c = engine.addAudioClip (*t, f, it.pos, err))
             {
@@ -198,10 +227,26 @@ bool importProject (Engine& engine, const File& rpp, String& report)
         if (r.name.isEmpty()) r.name = "Region " + String (kv.first);
         r.startSec = a;
         r.endSec = b;
-        r.tempo[0].bpm = bpm;
-        r.tempo[0].num = jlimit (1, 32, sigNum);
-        r.tempo[0].den = sigDen;
-        r.tempo[0].pulse = shedlive::defaultPulseFor (r.tempo[0].num, r.tempo[0].den);
+        // the song's tempo list: what's in effect at its start, then every change inside it, on whole bars
+        auto segFor = [] (const TempoPt& p, int bar)
+        {
+            shedlive::TempoSegment s;
+            s.bar = bar;
+            s.num = jlimit (1, 32, p.num);
+            s.den = (p.den == 1 || p.den == 2 || p.den == 4 || p.den == 8 || p.den == 16) ? p.den : 4;
+            s.pulse = shedlive::defaultPulseFor (s.num, s.den);
+            // Reaper's bpm is quarter notes per minute; Shed Live counts in the pulse
+            s.bpm = p.bpm / shedlive::pulseQuarters (s.pulse);
+            return s;
+        };
+        r.tempo = { segFor (tempoAt (a), 1) };
+        for (auto& p : env)
+        {
+            if (p.sec <= a + 1.0e-6 || p.sec >= b) continue;
+            const int bar = (int) std::lround (r.secToBar (p.sec - a));
+            if (bar <= r.tempo.back().bar) { r.tempo.back() = segFor (p, r.tempo.back().bar); continue; }
+            r.tempo.push_back (segFor (p, bar));
+        }
         for (auto& m : plain)
             if (m.pos >= a && m.pos < b)
                 r.markers.push_back ({ jmax (1.0, r.secToBar (m.pos - a)), m.name.isEmpty() ? String ("Marker") : m.name, false });
@@ -213,11 +258,35 @@ bool importProject (Engine& engine, const File& rpp, String& report)
     report = "Imported " + String (clips) + " clip(s) on " + String ((int) tracks.size()) + " track(s) and " + String (regionsMade)
              + " region(s) from " + rpp.getFileName() + " at " + String (bpm, 2) + " bpm.\n"
              + (missing > 0 ? String (missing) + " audio file(s) could not be found.\n" : String())
-             + (hasTempoEnv ? "The project has tempo changes; Shed took the first tempo only.\n" : String())
+             + (hasTempoEnv ? "The project has tempo changes: they're in each song's tempo list (Songs & markers). Shed's own timeline uses the first tempo.\n" : String())
              + (skippedMidi ? "MIDI items and effects were not imported.\n" : String("Effects were not imported.\n"))
              + report;
     engine.sendChangeMessage();
     return true;
+}
+
+int relinkMissing (Engine& engine, std::vector<MissingItem>& missing, const File& folder)
+{
+    int found = 0;
+    for (auto it = missing.begin(); it != missing.end();)
+    {
+        auto norm = it->file.replaceCharacter ('\\', '/');
+        const auto name = norm.fromLastOccurrenceOf ("/", false, false);
+        auto hits = folder.findChildFiles (File::findFiles, true, name.isEmpty() ? norm : name);
+        auto& tracks = engine.getTracks();
+        if (hits.isEmpty() || it->trackIndex < 0 || it->trackIndex >= tracks.size()) { ++it; continue; }
+        String err;
+        if (auto* c = engine.addAudioClip (*tracks[it->trackIndex], hits.getFirst(), it->pos, err))
+        {
+            const ScopedLock sl (engine.getLock());
+            c->offset = jlimit (0.0, c->sourceLength, it->soffs);
+            c->length = jlimit (0.01, c->sourceLength - c->offset, it->len > 0 ? it->len : c->sourceLength);
+            ++found;
+            it = missing.erase (it);
+        }
+        else ++it;
+    }
+    return found;
 }
 
 //==============================================================================
@@ -227,17 +296,65 @@ static String n6 (double v) { return String (v, 6); }
 bool exportProject (Engine& engine, const File& rpp, String& report)
 {
     String out;
+    const auto dir = rpp.getParentDirectory();
+    const auto media = dir.getChildFile ("Media");
+    std::map<String, String> copied;   // source path -> relative path written in the .rpp
+    StringArray copyErrors;
+
+    // audio sits next to the .rpp (Media/...), referenced with forward slashes: works on Windows, Mac and Linux
+    auto relPathFor = [&] (const File& src) -> String
+    {
+        auto key = src.getFullPathName();
+        if (auto it = copied.find (key); it != copied.end()) return it->second;
+        String rel;
+        if (src.isAChildOf (dir))
+            rel = src.getRelativePathFrom (dir).replaceCharacter ('\\', '/');
+        else
+        {
+            media.createDirectory();
+            auto dest = media.getChildFile (src.getFileName());
+            for (int n = 2; dest.existsAsFile() && dest.getSize() != src.getSize(); ++n)
+                dest = media.getChildFile (src.getFileNameWithoutExtension() + "-" + String (n) + src.getFileExtension());
+            if (! dest.existsAsFile() && ! src.copyFileTo (dest))
+            {
+                copyErrors.add (src.getFullPathName());
+                rel = src.getFullPathName();   // fall back to where it is
+            }
+            else
+                rel = "Media/" + dest.getFileName();
+        }
+        copied[key] = rel;
+        return rel;
+    };
+
     double bpm = engine.getBpm();
     int num = 4, den = 4;
     if (! engine.getRegions().empty() && ! engine.getRegions().front().tempo.empty())
     {
         auto& s = engine.getRegions().front().tempo.front();
-        bpm = s.bpm; num = s.num; den = s.den;
+        bpm = s.bpm * shedlive::pulseQuarters (s.pulse); num = s.num; den = s.den;
     }
 
-    out << "<REAPER_PROJECT 0.1 \"6.0/Shed\" " << (int64) Time::currentTimeMillis() / 1000 << "\n";
+    out << "<REAPER_PROJECT 0.1 \"7.0/Shed\" " << (int64) Time::currentTimeMillis() / 1000 << "\n";
     out << "  SAMPLERATE " << (int) engine.getSampleRate() << " 0 0\n";
     out << "  TEMPO " << n6 (bpm) << " " << num << " " << den << "\n";
+
+    // each song's tempo list becomes tempo envelope points (square = instant changes)
+    struct Pt { double sec, bpm; int num, den; };
+    std::vector<Pt> pts;
+    for (auto& r : engine.getRegions())
+        for (auto& s : r.tempo)
+            pts.push_back ({ r.startSec + r.barToSec (s.bar), s.bpm * shedlive::pulseQuarters (s.pulse), s.num, s.den });
+    std::sort (pts.begin(), pts.end(), [] (auto& a, auto& b) { return a.sec < b.sec; });
+    if (! pts.empty())
+    {
+        out << "  <TEMPOENVEX\n    ACT 1 -1\n    VIS 1 0 1\n    LANEHEIGHT 0 0\n    ARM 0\n    DEFSHAPE 1 -1 -1\n";
+        if (pts.front().sec > 0.0005)
+            out << "    PT 0 " << n6 (bpm) << " 1 " << (num + den * 65536) << " 0 1\n";
+        for (auto& p : pts)
+            out << "    PT " << n6 (p.sec) << " " << n6 (p.bpm) << " 1 " << (p.num + p.den * 65536) << " 0 1\n";
+        out << "  >\n";
+    }
 
     int idx = 1;
     for (auto& r : engine.getRegions())
@@ -266,7 +383,7 @@ bool exportProject (Engine& engine, const File& rpp, String& report)
             out << "      SOFFS " << n6 (c->offset) << "\n";
             out << "      NAME " << q (c->file.getFileName()) << "\n";
             out << "      <SOURCE WAVE\n";
-            out << "        FILE " << q (c->file.getFullPathName()) << "\n";
+            out << "        FILE " << q (relPathFor (c->file)) << "\n";
             out << "      >\n";
             out << "    >\n";
         }
@@ -280,9 +397,10 @@ bool exportProject (Engine& engine, const File& rpp, String& report)
         return false;
     }
     report = "Wrote " + rpp.getFileName() + " with " + String (engine.getTracks().size()) + " track(s) and "
-             + String ((int) engine.getRegions().size()) + " region(s).\nAudio files are referenced where they are now, not copied.\n"
+             + String ((int) engine.getRegions().size()) + " region(s).\nAudio is in the Media folder next to it, so the folder opens on any computer.\n"
+             + (copyErrors.isEmpty() ? String() : "Couldn't copy (left where they are):\n" + copyErrors.joinIntoString ("\n") + "\n")
              + (skippedMidi > 0 ? String (skippedMidi) + " MIDI clip(s) were not included.\n" : String())
-             + "Effects and the tempo map beyond the first song's tempo are not included.";
+             + "Effects and automation are not included.";
     return true;
 }
 } // namespace reaper

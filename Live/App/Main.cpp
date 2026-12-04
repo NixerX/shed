@@ -1,5 +1,6 @@
 // Shed Live — a multitrack backing-track player in the spirit of the Cymatic LP-16.
 #include "LiveComponent.h"
+#include "../../Source/FlatLook.h"
 
 class ShedLiveApplication : public juce::JUCEApplication
 {
@@ -10,6 +11,7 @@ public:
 
     void initialise (const juce::String& commandLine) override
     {
+        juce::LookAndFeel::setDefaultLookAndFeel (&lnf);
         window = std::make_unique<MainWindow>();
 
         // shedlive [--fullscreen] [path/to/set.json]
@@ -24,14 +26,15 @@ public:
         }
     }
 
-    void shutdown() override { window.reset(); }
+    void shutdown() override { window.reset(); juce::LookAndFeel::setDefaultLookAndFeel (nullptr); }
     void systemRequestedQuit() override { quit(); }
 
 private:
+    FlatLook lnf;
     struct MainWindow : public juce::DocumentWindow
     {
         MainWindow()
-            : juce::DocumentWindow ("Shed Live", juce::Colour (0xff121214), juce::DocumentWindow::allButtons)
+            : juce::DocumentWindow ("Shed Live " JUCE_APPLICATION_VERSION_STRING, juce::Colour (0xff121214), juce::DocumentWindow::allButtons)
         {
             setUsingNativeTitleBar (true);
             live = new LiveComponent();

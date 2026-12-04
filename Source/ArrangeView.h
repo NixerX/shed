@@ -33,10 +33,11 @@ public:
     int getSelectedTrack() const { return selectedTrack; }
     void selectTrack (int i);
     bool snapEnabled = true;
+    double gridDiv = 0.0;   // grid in beats (quarter notes); 0 = follows the zoom
 
     // geometry helpers (x relative to lane area)
     static constexpr int headerWidth = 250;
-    static constexpr int rulerHeight = 24;
+    static constexpr int rulerHeight = 64;
     static constexpr int trackHeight = 86;
     double xToBeat (double x) const { return scrollBeats + x / pixelsPerBeat; }
     double beatToX (double b) const { return (b - scrollBeats) * pixelsPerBeat; }

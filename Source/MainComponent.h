@@ -1,5 +1,6 @@
 #pragma once
 #include "Engine.h"
+#include "Reaper.h"
 #include "ArrangeView.h"
 #include "PianoRoll.h"
 
@@ -46,6 +47,8 @@ private:
     void importLiveSet();
     void importReaper();
     void openReaperAsProject (const juce::File&);
+    void showReaperReport (const juce::String& title, const juce::String& text, bool ok);
+    std::vector<reaper::MissingItem> reaperMissing;
     void exportReaper();
     juce::File findLame() const;
 
@@ -64,6 +67,7 @@ private:
     ArrangeView arrange;
 
     juce::TextButton rewindB { "|<" }, playB { "Play" }, stopB { "Stop" }, recB { "Rec" }, clickB { "Click" }, snapB { "Snap" };
+    juce::ComboBox gridBox;
     juce::Label timeLabel, bpmLabel, masterLabel, cpuLabel;
     juce::Slider bpmSlider, masterSlider;
     float masterMeterL = 0, masterMeterR = 0;

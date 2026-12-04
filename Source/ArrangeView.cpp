@@ -956,6 +956,8 @@ void ArrangeView::importAudio (const Array<File>& files, int trackIndex, double 
 bool ArrangeView::isInterestedInFileDrag (const StringArray& files)
 {
     for (auto& f : files)
+        if (File (f).hasFileExtension ("rpp")) return true;
+    for (auto& f : files)
         if (engine.getAudioFormats().findFormatForFileExtension (File (f).getFileExtension()) != nullptr)
             return true;
     return false;
@@ -963,6 +965,12 @@ bool ArrangeView::isInterestedInFileDrag (const StringArray& files)
 
 void ArrangeView::filesDropped (const StringArray& files, int x, int y)
 {
+    for (auto& f : files)
+        if (File (f).hasFileExtension ("rpp"))
+        {
+            if (onReaperDropped) onReaperDropped (File (f));
+            return;
+        }
     Array<File> audio;
     for (auto& f : files)
         if (engine.getAudioFormats().findFormatForFileExtension (File (f).getFileExtension()) != nullptr)

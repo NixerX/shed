@@ -45,6 +45,7 @@ private:
     void showLiveExportDialog();
     void importLiveSet();
     void importReaper();
+    void openReaperAsProject (const juce::File&);
     void exportReaper();
     juce::File findLame() const;
 

@@ -205,6 +205,7 @@ and lights, and a setlist you run from a foot controller.
                                          and its .json, plus a set file in the order
                                          shown.
   Songs menu > Import Shed Live set...   brings a set or song back into Shed as songs.
+  File > Open (or drag an .rpp onto Shed)  opens a Reaper session as a new project.
   Songs menu > Import / Export Reaper session   .RPP files: tracks, audio clips, tempo,
                                          markers and regions. Effects, automation and
                                          MIDI items are not carried over.

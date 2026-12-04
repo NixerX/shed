@@ -181,6 +181,7 @@ MainComponent::MainComponent (ApplicationProperties& props) : appProps (props), 
     arrange.onOpenPianoRoll = [this] (MidiClip* c) { openPianoRoll (c); };
     arrange.onMidiClipAboutToBeDeleted = [this] (MidiClip* c) { closePianoRollFor (c); };
     arrange.onDeleteTrack = [this] (int i) { deleteTrack (i); };
+    arrange.onReaperDropped = [this] (const File& f) { confirmDiscard ([this, f] { openReaperAsProject (f); }); };
     arrange.onOpenPlugin = [this] (Track& t, int s) { openPluginWindow (t, s); };
     arrange.onRemovePlugin = [this] (Track& t, int s) { removePlugin (t, s); };
     addAndMakeVisible (arrange);
@@ -506,12 +507,15 @@ void MainComponent::openProject()
 {
     confirmDiscard ([this]
     {
-        chooser = std::make_unique<FileChooser> ("Open project", projectFile.getParentDirectory(), "*.shed");
+        // no filter: some platform choosers hide .RPP/.rpp depending on case or registered types
+        chooser = std::make_unique<FileChooser> ("Open a Shed project or a Reaper session (.rpp)", projectFile.getParentDirectory());
         chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
                               [this] (const FileChooser& fc)
                               {
                                   auto f = fc.getResult();
-                                  if (f.existsAsFile()) loadFrom (f);
+                                  if (! f.existsAsFile()) return;
+                                  if (f.hasFileExtension ("rpp")) openReaperAsProject (f);
+                                  else loadFrom (f);
                               });
     });
 }
@@ -946,7 +950,7 @@ void MainComponent::importLiveSet()
 
 void MainComponent::importReaper()
 {
-    chooser = std::make_unique<FileChooser> ("Pick a Reaper project", File::getSpecialLocation (File::userDocumentsDirectory), "*.rpp;*.RPP");
+    chooser = std::make_unique<FileChooser> ("Pick a Reaper project (.rpp) to add to this project", File::getSpecialLocation (File::userDocumentsDirectory));
     chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
                           [this] (const FileChooser& fc)
     {
@@ -956,6 +960,21 @@ void MainComponent::importReaper()
         const bool ok = reaper::importProject (engine, f, report);
         AlertWindow::showMessageBoxAsync (ok ? MessageBoxIconType::InfoIcon : MessageBoxIconType::WarningIcon, "Import Reaper session", report);
     });
+}
+
+// Opens a Reaper session as a fresh, unsaved Shed project.
+void MainComponent::openReaperAsProject (const File& f)
+{
+    closeAllWindows();
+    engine.clearProject();
+    projectFile = File();
+    String report;
+    const bool ok = reaper::importProject (engine, f, report);
+    bpmSlider.setValue (engine.getBpm(), dontSendNotification);
+    masterSlider.setValue (0.0, dontSendNotification);
+    updateTitle();
+    AlertWindow::showMessageBoxAsync (ok ? MessageBoxIconType::InfoIcon : MessageBoxIconType::WarningIcon, "Open Reaper session",
+                                      report + (ok ? "\nUse File > Save As to keep it as a Shed project." : ""));
 }
 
 void MainComponent::exportReaper()

@@ -17,6 +17,7 @@ public:
     std::function<void (MidiClip*)> onOpenPianoRoll;
     std::function<void (MidiClip*)> onMidiClipAboutToBeDeleted;
     std::function<void (int)> onDeleteTrack;
+    std::function<void (const juce::File&)> onReaperDropped;
     std::function<void (Track&, int)> onOpenPlugin;
     std::function<void (Track&, int)> onRemovePlugin;
 

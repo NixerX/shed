@@ -1,4 +1,8 @@
+#include "Theme.h"
 #include "MainComponent.h"
+#include "RegionsEditor.h"
+#include "LiveExport.h"
+#include "Reaper.h"
 
 using namespace juce;
 
@@ -8,7 +12,9 @@ enum MenuIds
     idAddAudio = 20, idAddMidi, idDeleteTrack,
     idSplit = 30, idDeleteClip, idSnap, idZoomIn, idZoomOut,
     idAudioSettings = 40, idPluginManager, idLamePath,
-    idShortcuts = 50
+    idShortcuts = 50,
+    idRegions = 60, idNewSong, idLiveExport, idLiveImport, idReaperImport, idReaperExport,
+    idThemeSystem = 70, idThemeDark, idThemeLight
 };
 
 //==============================================================================
@@ -16,7 +22,7 @@ class PluginWindow : public DocumentWindow
 {
 public:
     PluginWindow (AudioPluginInstance& p, const String& trackName, std::function<void (PluginWindow*)> onClose)
-        : DocumentWindow (trackName + " - " + p.getName(), Colour (0xff2a2a2f), DocumentWindow::closeButton),
+        : DocumentWindow (trackName + " - " + p.getName(), shedtheme::panel(), DocumentWindow::closeButton),
           plugin (p), closeCallback (std::move (onClose))
     {
         setUsingNativeTitleBar (true);
@@ -237,7 +243,7 @@ void MainComponent::resized()
 
 void MainComponent::paint (Graphics& g)
 {
-    g.fillAll (Colour (0xff1c1c20));
+    g.fillAll (shedtheme::window());
     auto meter = Rectangle<int> (getWidth() - 34, (getHeight() - arrange.getHeight()) - 40, 22, 32);
     auto drawBar = [&] (Rectangle<int> b, float v)
     {
@@ -347,7 +353,7 @@ bool MainComponent::keyPressed (const KeyPress& k)
 //==============================================================================
 StringArray MainComponent::getMenuBarNames()
 {
-    return { "File", "Edit", "Track", "Options", "Help" };
+    return { "File", "Edit", "Track", "Songs", "Options", "Help" };
 }
 
 PopupMenu MainComponent::getMenuForIndex (int index, const String&)
@@ -383,11 +389,29 @@ PopupMenu MainComponent::getMenuForIndex (int index, const String&)
     }
     else if (index == 3)
     {
+        m.addItem (idNewSong, "New song at playhead");
+        m.addItem (idRegions, "Songs & markers...");
+        m.addSeparator();
+        m.addItem (idLiveExport, "Export to Shed Live...");
+        m.addItem (idLiveImport, "Import Shed Live set / song...");
+        m.addSeparator();
+        m.addItem (idReaperImport, "Import Reaper session (.RPP)...");
+        m.addItem (idReaperExport, "Export Reaper session (.RPP)...");
+    }
+    else if (index == 4)
+    {
+        const int th = appProps.getUserSettings()->getIntValue ("theme", 1);
+        PopupMenu look;
+        look.addItem (idThemeSystem, "Follow system", true, th == 0);
+        look.addItem (idThemeDark, "Dark", true, th == 1);
+        look.addItem (idThemeLight, "Light", true, th == 2);
+        m.addSubMenu ("Appearance", look);
+        m.addSeparator();
         m.addItem (idAudioSettings, "Audio / MIDI settings...");
         m.addItem (idPluginManager, "Plugin manager (scan VST3/LV2/AU)...");
         m.addItem (idLamePath, "Set LAME encoder path (for MP3)...");
     }
-    else if (index == 4)
+    else if (index == 5)
     {
         m.addItem (idShortcuts, "Keyboard shortcuts");
     }
@@ -417,6 +441,15 @@ void MainComponent::menuItemSelected (int id, int)
         case idPluginManager: showPluginManager(); break;
         case idLamePath:      chooseLamePath(); break;
         case idShortcuts:     showShortcuts(); break;
+        case idRegions:       RegionsEditor::openWindow (engine); break;
+        case idNewSong:       newSongHere(); break;
+        case idLiveExport:    showLiveExportDialog(); break;
+        case idLiveImport:    importLiveSet(); break;
+        case idReaperImport:  importReaper(); break;
+        case idReaperExport:  exportReaper(); break;
+        case idThemeSystem:   setTheme (0); break;
+        case idThemeDark:     setTheme (1); break;
+        case idThemeLight:    setTheme (2); break;
         default: break;
     }
 }
@@ -697,7 +730,7 @@ void MainComponent::showAudioSettings()
     DialogWindow::LaunchOptions o;
     o.content.setOwned (sel);
     o.dialogTitle = "Audio / MIDI Settings";
-    o.dialogBackgroundColour = Colour (0xff2a2a2f);
+    o.dialogBackgroundColour = shedtheme::panel();
     o.useNativeTitleBar = true;
     o.resizable = true;
     o.componentToCentreAround = this;
@@ -713,7 +746,7 @@ void MainComponent::showPluginManager()
     DialogWindow::LaunchOptions o;
     o.content.setOwned (list);
     o.dialogTitle = "Plugin Manager - use 'Options...' > 'Scan for new or updated ... plug-ins'";
-    o.dialogBackgroundColour = Colour (0xff2a2a2f);
+    o.dialogBackgroundColour = shedtheme::panel();
     o.useNativeTitleBar = true;
     o.resizable = true;
     o.componentToCentreAround = this;
@@ -808,6 +841,137 @@ void MainComponent::deleteTrack (int index)
 
 void MainComponent::closeAllWindows()
 {
+    RegionsEditor::closeWindow();
     pianoRolls.clear();
     pluginWindows.clear();
+}
+
+//==============================================================================
+// Songs, Shed Live and Reaper
+//==============================================================================
+void MainComponent::setTheme (int mode)
+{
+    appProps.getUserSettings()->setValue ("theme", mode);
+    appProps.saveIfNeeded();
+    shedtheme::apply (mode);
+    if (auto* top = getTopLevelComponent())
+    {
+        if (auto* w = dynamic_cast<DocumentWindow*> (top)) w->setBackgroundColour (shedtheme::window());
+        top->sendLookAndFeelChange();
+        top->repaint();
+    }
+    repaint();
+}
+
+void MainComponent::newSongHere()
+{
+    Region r;
+    r.name = "Song " + String ((int) engine.getRegions().size() + 1);
+    r.startSec = engine.getPlayPosition() / engine.getSampleRate();
+    r.tempo[0].bpm = engine.getBpm();
+    engine.getRegions().push_back (r);
+    engine.sendChangeMessage();
+    RegionsEditor::openWindow (engine);
+}
+
+void MainComponent::showLiveExportDialog()
+{
+    auto& regions = engine.getRegions();
+    if (regions.empty())
+    {
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Export to Shed Live",
+            "There are no songs yet. Use Songs > New song at playhead to mark where each song starts and ends.");
+        return;
+    }
+    if (engine.isPlaying()) engine.stop();
+
+    struct Opts { OwnedArray<ToggleButton> boxes; };
+    auto opts = std::make_shared<Opts>();
+
+    dialog = std::make_unique<AlertWindow> ("Export to Shed Live",
+        "Tick the songs to export (in this order). Each song's tracks are rendered from its bar 1 into a Shed Live song folder.",
+        MessageBoxIconType::NoIcon, this);
+    for (auto& r : regions)
+    {
+        auto* b = opts->boxes.add (new ToggleButton (r.name));
+        b->setSize (360, 24);
+        b->setToggleState (true, dontSendNotification);
+        dialog->addCustomComponent (b);
+    }
+    dialog->addTextEditor ("set", projectFile != File() ? projectFile.getFileNameWithoutExtension() : String ("My Set"),
+                           "Set name (leave empty to export songs only):");
+    dialog->addButton ("Choose folder & export", 1, KeyPress (KeyPress::returnKey));
+    dialog->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+
+    dialog->enterModalState (true, ModalCallbackFunction::create ([this, opts] (int r)
+    {
+        const auto setName = dialog->getTextEditorContents ("set").trim();
+        std::vector<int> idx;
+        for (int i = 0; i < opts->boxes.size(); ++i)
+            if (opts->boxes[i]->getToggleState()) idx.push_back (i);
+        MessageManager::callAsync ([this, opts] { dialog.reset(); });
+        if (r != 1 || idx.empty()) return;
+
+        auto start = File (appProps.getUserSettings()->getValue ("liveLibrary",
+                           File::getSpecialLocation (File::userMusicDirectory).getChildFile ("Shed Live").getFullPathName()));
+        start.createDirectory();
+        chooser = std::make_unique<FileChooser> ("Export into this folder (your Shed Live library)", start);
+        chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectDirectories,
+                              [this, idx, setName] (const FileChooser& fc)
+        {
+            auto folder = fc.getResult();
+            if (! folder.isDirectory()) return;
+            appProps.getUserSettings()->setValue ("liveLibrary", folder.getFullPathName());
+            appProps.saveIfNeeded();
+            liveexport::exportRegions (engine, idx, folder, setName);
+        });
+    }));
+}
+
+void MainComponent::importLiveSet()
+{
+    chooser = std::make_unique<FileChooser> ("Pick a Shed Live set (.json) or a song's .json file",
+                                             File (appProps.getUserSettings()->getValue ("liveLibrary", File::getSpecialLocation (File::userMusicDirectory).getFullPathName())),
+                                             "*.json");
+    chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+                          [this] (const FileChooser& fc)
+    {
+        auto f = fc.getResult();
+        if (! f.existsAsFile()) return;
+        String report;
+        const bool ok = liveexport::importLiveSet (engine, f, report);
+        AlertWindow::showMessageBoxAsync (ok ? MessageBoxIconType::InfoIcon : MessageBoxIconType::WarningIcon, "Import from Shed Live", report);
+    });
+}
+
+void MainComponent::importReaper()
+{
+    chooser = std::make_unique<FileChooser> ("Pick a Reaper project", File::getSpecialLocation (File::userDocumentsDirectory), "*.rpp;*.RPP");
+    chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+                          [this] (const FileChooser& fc)
+    {
+        auto f = fc.getResult();
+        if (! f.existsAsFile()) return;
+        String report;
+        const bool ok = reaper::importProject (engine, f, report);
+        AlertWindow::showMessageBoxAsync (ok ? MessageBoxIconType::InfoIcon : MessageBoxIconType::WarningIcon, "Import Reaper session", report);
+    });
+}
+
+void MainComponent::exportReaper()
+{
+    chooser = std::make_unique<FileChooser> ("Save as a Reaper project",
+                                             (projectFile != File() ? projectFile.getParentDirectory() : File::getSpecialLocation (File::userDocumentsDirectory))
+                                                 .getChildFile ((projectFile != File() ? projectFile.getFileNameWithoutExtension() : String ("Shed export")) + ".RPP"),
+                                             "*.rpp;*.RPP");
+    chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::warnAboutOverwriting,
+                          [this] (const FileChooser& fc)
+    {
+        auto f = fc.getResult();
+        if (f == File()) return;
+        if (! f.hasFileExtension ("rpp")) f = f.withFileExtension ("RPP");
+        String report;
+        const bool ok = reaper::exportProject (engine, f, report);
+        AlertWindow::showMessageBoxAsync (ok ? MessageBoxIconType::InfoIcon : MessageBoxIconType::WarningIcon, "Export Reaper session", report);
+    });
 }

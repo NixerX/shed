@@ -112,6 +112,14 @@ struct ClickDef
     bool accentOne = true;  // different sound on beat 1
     bool accentPulse = true;// subdivisions quieter than the pulse
     float accentHz = 1600.0f, beatHz = 1100.0f;
+
+    // Secondary click: a second generated click on its own output / level / subdivision / pitch
+    // (e.g. eighth-note ticks to a different in-ear mix, or a quiet click for the drummer).
+    bool secondary = false;
+    Outs outs2;                 // empty = same as the main click
+    float gainDb2 = -12.0f;
+    int subdiv2 = 2;            // clicks per pulse
+    float hz2 = 800.0f;
 };
 
 struct SongDef

@@ -1,6 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include <bitset>
+#include "SongMap.h"
 
 //==============================================================================
 // Data model
@@ -57,6 +58,8 @@ struct Track
     float pan = 0.0f;          // -1..1
     bool mute = false, solo = false, armed = false, monitor = false;
     int inputChannel = -1;     // -1 = stereo 1/2, otherwise mono channel index
+    juce::String liveOut;      // Shed Live output for this track's stem, e.g. "1-2" or "17" (empty = automatic)
+    int midiChannel = 1;       // channel used when this MIDI track is exported to Shed Live
 
     juce::OwnedArray<AudioClip> audioClips;
     juce::OwnedArray<MidiClip> midiClips;
@@ -90,6 +93,9 @@ public:
     juce::KnownPluginList& getKnownPlugins() { return knownPlugins; }
     juce::AudioFormatManager& getAudioFormats() { return audioFormats; }
     juce::CriticalSection& getLock() { return lock; }
+
+    // ---- regions (one per song, for Shed Live) ----
+    std::vector<Region>& getRegions() { return regions; }
 
     // ---- tracks ----
     juce::OwnedArray<Track>& getTracks() { return tracks; }
@@ -145,7 +151,8 @@ public:
     };
     // Renders the whole project. onlyTrack = -1 for full mix, otherwise a single track (stem).
     bool render (const std::vector<RenderTarget>& targets, int onlyTrack, int mp3QualityIndex,
-                 const juce::File& lameExe, std::function<bool (double)> progress, juce::String& error);
+                 const juce::File& lameExe, std::function<bool (double)> progress, juce::String& error,
+                 double startSeconds = 0.0, double endSeconds = -1.0); // range: used by Export Song
 
     // ---- persistence ----
     std::unique_ptr<juce::XmlElement> saveProject() const;
@@ -180,6 +187,7 @@ private:
 
     juce::CriticalSection lock;
     juce::OwnedArray<Track> tracks;
+    std::vector<Region> regions;
 
     double sampleRate = 44100.0;
     int blockSize = 512;

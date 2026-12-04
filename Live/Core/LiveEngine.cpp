@@ -168,7 +168,8 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
                 if (auto* seq = mf.getTrack (t))
                     for (auto* e : *seq)
                         if (! e->message.isMetaEvent())
-                            s->midi.push_back ({ (juce::int64) std::llround (e->message.getTimeStamp() * sr), e->message });
+                            // MIDI is timed against the audio file (exported from the same start), so shift by bar 1's offset
+                            s->midi.push_back ({ (juce::int64) std::llround (e->message.getTimeStamp() * sr) - s->startOffset, e->message });
             for (auto& e : s->midi)
                 if (e.msg.getChannel() > 0)
                     s->midiChannels |= (juce::uint16) (1u << (e.msg.getChannel() - 1));
@@ -252,6 +253,8 @@ std::shared_ptr<SongInstance> SongInstance::load (const SongDef& def, juce::Audi
     s->generateClick = def.click.mode == ClickDef::Mode::Generate;
     s->clickOuts = clickOuts;
     s->clickGain = juce::Decibels::decibelsToGain (def.click.gainDb);
+    s->clickOuts2 = def.click.outs2;
+    s->clickGain2 = juce::Decibels::decibelsToGain (def.click.gainDb2);
     s->click = def.click;
     if (def.click.mode != ClickDef::Mode::Off && s->clickOuts.empty())
         problems.add (prefix + "click has no output");
@@ -374,7 +377,7 @@ void LiveEngine::start (SongInstance& s, bool countIn, int offset)
     pos = countIn ? -s.countInSamples : 0;
     looping = false;
     continueRequest = false;
-    click.remaining = 0;
+    click.remaining = click2.remaining = 0;
     state = State::Playing;
     jumpAt = jumpTarget = -1;
     jumpRequest = -1;
@@ -548,7 +551,7 @@ void LiveEngine::doJump (SongInstance& s, juce::int64 target)
     pos = target;
     looping = false;
     continueRequest = false;
-    click.remaining = 0;
+    click.remaining = click2.remaining = 0;
     midiCursor = midiIndexAt (s, target);
     for (auto& st : s.stems)
         if (st->ram.getNumSamples() == 0 && st->buffering != nullptr)
@@ -625,46 +628,53 @@ void LiveEngine::renderSpan (SongInstance& s, float* const* outs, int numOuts, i
         }
     }
 
-    // ---- generated click (count-in too) ----
-    if (s.generateClick && ! s.clickOuts.empty())
+    // ---- generated click (count-in too): main, plus an optional secondary on its own output ----
+    auto renderClick = [&] (ClickVoice& v, const Outs& outsList, float gain, int subdiv, float accentHz, float beatHz, bool accentOne)
     {
+        if (outsList.empty()) return;
         std::array<std::pair<int, int>, 128> starts;
         size_t numStarts = 0;
-        s.tempo.forEachClick (p, p + len, sampleRate, s.click.subdiv, [&] (juce::int64 at, int level)
+        s.tempo.forEachClick (p, p + len, sampleRate, subdiv, [&] (juce::int64 at, int level)
         {
             if (numStarts < starts.size())
                 starts[numStarts++] = { (int) (at - p), level };
         });
+        if (numStarts == 0 && v.remaining == 0) return;
 
-        if (numStarts > 0 || click.remaining > 0)
+        auto* buf = scratch.getWritePointer (0);
+        juce::FloatVectorOperations::clear (buf, len);
+        size_t ns = 0;
+        for (int i = 0; i < len; ++i)
         {
-            auto* buf = scratch.getWritePointer (0);
-            juce::FloatVectorOperations::clear (buf, len);
-            size_t ns = 0;
-            for (int i = 0; i < len; ++i)
+            while (ns < numStarts && starts[ns].first <= i)
             {
-                while (ns < numStarts && starts[ns].first <= i)
-                {
-                    const int level = starts[ns].second;
-                    const bool accent = level == 0 && s.click.accentOne;
-                    const bool quiet = level == 2 && s.click.accentPulse;
-                    click.freq = accent ? s.click.accentHz : s.click.beatHz;
-                    click.amp = accent ? 1.0f : quiet ? 0.4f : 0.75f;
-                    click.total = click.remaining = (int) (sampleRate * 0.035);
-                    click.phase = 0;
-                    ++ns;
-                }
-                if (click.remaining > 0)
-                {
-                    const double t = (double) (click.total - click.remaining) / sampleRate;
-                    buf[i] = click.amp * (float) (std::exp (-t / 0.008) * std::sin (click.phase));
-                    click.phase += juce::MathConstants<double>::twoPi * click.freq / sampleRate;
-                    --click.remaining;
-                }
+                const int level = starts[ns].second;
+                const bool accent = level == 0 && accentOne;
+                const bool quiet = level == 2 && s.click.accentPulse;
+                v.freq = accent ? accentHz : beatHz;
+                v.amp = accent ? 1.0f : quiet ? 0.4f : 0.75f;
+                v.total = v.remaining = (int) (sampleRate * 0.035);
+                v.phase = 0;
+                ++ns;
             }
-            for (auto o : s.clickOuts)
-                addTo (o, buf, s.clickGain, offset, len);
+            if (v.remaining > 0)
+            {
+                const double t = (double) (v.total - v.remaining) / sampleRate;
+                buf[i] = v.amp * (float) (std::exp (-t / 0.008) * std::sin (v.phase));
+                v.phase += juce::MathConstants<double>::twoPi * v.freq / sampleRate;
+                --v.remaining;
+            }
         }
+        for (auto o : outsList)
+            addTo (o, buf, gain, offset, len);
+    };
+
+    if (s.generateClick)
+    {
+        renderClick (click, s.clickOuts, s.clickGain, s.click.subdiv, s.click.accentHz, s.click.beatHz, s.click.accentOne);
+        if (s.click.secondary)
+            renderClick (click2, s.clickOuts2.empty() ? s.clickOuts : s.clickOuts2, s.clickGain2,
+                         s.click.subdiv2, s.click.hz2, s.click.hz2, false);
     }
 
     // ---- audio cues (can start in the count-in) ----

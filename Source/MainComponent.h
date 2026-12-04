@@ -40,6 +40,12 @@ private:
     void showPluginManager();
     void chooseLamePath();
     void showShortcuts();
+    void setTheme (int mode);   // 0 follow system, 1 dark, 2 light
+    void newSongHere();
+    void showLiveExportDialog();
+    void importLiveSet();
+    void importReaper();
+    void exportReaper();
     juce::File findLame() const;
 
     void openPianoRoll (MidiClip*);

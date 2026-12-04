@@ -1,3 +1,4 @@
+#include "Theme.h"
 #include "PianoRoll.h"
 
 using namespace juce;
@@ -95,7 +96,7 @@ public:
             if (x > clipR.getRight()) break;
             const bool bar = std::fmod (b, 4.0) < 1.0e-6;
             const bool beat = std::fmod (b, 1.0) < 1.0e-6;
-            g.setColour (Colours::white.withAlpha (bar ? 0.22f : beat ? 0.1f : 0.04f));
+            g.setColour (shedtheme::text().withAlpha (bar ? 0.22f : beat ? 0.1f : 0.05f));
             g.drawVerticalLine ((int) x, (float) clipR.getY(), (float) clipR.getBottom());
             if (bar)
             {
@@ -307,7 +308,7 @@ public:
 
     void paint (Graphics& g) override
     {
-        g.fillAll (Colour (0xff1e1e22));
+        g.fillAll (shedtheme::roll());
         for (int n = 0; n < 128; ++n)
         {
             const int y = (127 - n) * rowH - offsetY;
@@ -471,7 +472,7 @@ public:
         viewport.setBounds (r);
     }
 
-    void paint (Graphics& g) override { g.fillAll (Colour (0xff202024)); }
+    void paint (Graphics& g) override { g.fillAll (shedtheme::rollWindow()); }
 
     Engine& engine;
     MidiClip& clip;
@@ -486,7 +487,7 @@ public:
 
 //==============================================================================
 PianoRollWindow::PianoRollWindow (Engine& e, MidiClip& c, std::function<void (PianoRollWindow*)> onClose)
-    : DocumentWindow ("Piano Roll - " + c.name, Colour (0xff202024), DocumentWindow::closeButton),
+    : DocumentWindow ("Piano Roll - " + c.name, shedtheme::rollWindow(), DocumentWindow::closeButton),
       clip (&c), closeCallback (std::move (onClose))
 {
     setUsingNativeTitleBar (true);

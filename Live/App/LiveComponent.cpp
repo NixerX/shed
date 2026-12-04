@@ -6,9 +6,29 @@ using namespace shedlive;
 
 namespace
 {
-const juce::Colour bg (0xff121214), panel (0xff1c1d21), text (0xffe8e8e8), dim (0xff8a8d96),
+juce::Colour bg (0xff121214), panel (0xff1c1d21), text (0xffe8e8e8), dim (0xff8a8d96),
                    green (0xff3ddc84), amber (0xffffb020), red (0xffff4d4d), magenta (0xffd45cff),
                    cyan (0xff3ec7ff), accent (0xffff7a1a);
+
+// 0 = follow the system, 1 = dark, 2 = light
+void applyTheme (int mode)
+{
+    const bool dark = mode == 1 || (mode == 0 && juce::Desktop::getInstance().isDarkModeActive()) || mode < 0 || mode > 2;
+    if (dark)
+    {
+        bg = juce::Colour (0xff121214); panel = juce::Colour (0xff1c1d21); text = juce::Colour (0xffe8e8e8); dim = juce::Colour (0xff8a8d96);
+        green = juce::Colour (0xff3ddc84); amber = juce::Colour (0xffffb020); red = juce::Colour (0xffff4d4d); magenta = juce::Colour (0xffd45cff);
+        cyan = juce::Colour (0xff3ec7ff); accent = juce::Colour (0xffff7a1a);
+    }
+    else
+    {
+        bg = juce::Colour (0xfff1f1f3); panel = juce::Colour (0xffe1e2e7); text = juce::Colour (0xff1b1c20); dim = juce::Colour (0xff626672);
+        green = juce::Colour (0xff17a050); amber = juce::Colour (0xffd98200); red = juce::Colour (0xffd92b2b); magenta = juce::Colour (0xff9a2fc8);
+        cyan = juce::Colour (0xff1b86bd); accent = juce::Colour (0xffe0620a);
+    }
+    if (auto* v4 = dynamic_cast<juce::LookAndFeel_V4*> (&juce::LookAndFeel::getDefaultLookAndFeel()))
+        v4->setColourScheme (dark ? juce::LookAndFeel_V4::getDarkColourScheme() : juce::LookAndFeel_V4::getLightColourScheme());
+}
 
 juce::String fmtTime (double s)
 {
@@ -287,8 +307,16 @@ public:
         nameArea = area.removeFromTop (juce::jlimit (36.0f, 72.0f, getHeight() * 0.13f));
         juce::String title = s.songName;
         if (s.phase == P::EndOfSet) title = "End of set";
-        if (s.phase == P::Empty) title = s.hasSet ? "Add songs: + Song, Import Song, or drag folders in" : "Open or make a set to start";
-        g.drawFittedText (title, nameArea.toNearestInt(), juce::Justification::centredLeft, 1);
+        const bool emptyMsg = s.phase == P::Empty;
+        if (emptyMsg) title = s.hasSet ? "Add songs with + Song or Import Song" : "Open or make a set to start";
+        // shrink the font to fit instead of squashing the glyphs sideways
+        float titleH = emptyMsg ? juce::jmin (26.0f, nameArea.getHeight() * 0.6f) : juce::jlimit (28.0f, 64.0f, getHeight() * 0.11f);
+        if (emptyMsg) g.setColour (dim);
+        for (; titleH > 14.0f; titleH -= 2.0f)
+            if (juce::GlyphArrangement::getStringWidth (juce::Font (font (titleH, ! emptyMsg)), title) <= nameArea.getWidth())
+                break;
+        g.setFont (font (titleH, ! emptyMsg));
+        g.drawText (title, nameArea.toNearestInt(), juce::Justification::centredLeft, true);
 
         // ---- bar.beat, with the countdown ring on the right ----
         auto big = area.removeFromTop (juce::jlimit (60.0f, 150.0f, getHeight() * 0.27f));
@@ -669,6 +697,12 @@ public:
         libPath.setColour (juce::Label::textColourId, dim);
         addAndMakeVisible (libPath);
         addAndMakeVisible (libBtn);
+        themeLabel.setText ("Appearance", juce::dontSendNotification);
+        themeBox.addItemList ({ "Follow system", "Dark", "Light" }, 1);
+        themeBox.setSelectedId (owner.getSettings().getIntValue ("theme", 1) + 1, juce::dontSendNotification);
+        themeBox.onChange = [this] { owner.setTheme (themeBox.getSelectedId() - 1); };
+        addAndMakeVisible (themeLabel);
+        addAndMakeVisible (themeBox);
         libBtn.onClick = [this]
         {
             chooser = std::make_unique<juce::FileChooser> ("Song library folder", owner.getLibraryDir());
@@ -699,11 +733,14 @@ public:
         auto c = r.removeFromTop (34);
         libLabel.setBounds (c.removeFromLeft (120)); libBtn.setBounds (c.removeFromLeft (100).reduced (0, 3));
         libPath.setBounds (r.removeFromTop (30));
+        auto th = r.removeFromTop (34);
+        themeLabel.setBounds (th.removeFromLeft (120)); themeBox.setBounds (th.removeFromLeft (160).reduced (0, 3));
     }
 
 private:
     LiveComponent& owner;
-    juce::Label info, clickLabel, cueLabel, libLabel, libPath, countLabel, ringLabel;
+    juce::Label info, clickLabel, cueLabel, libLabel, libPath, countLabel, ringLabel, themeLabel;
+    juce::ComboBox themeBox;
     juce::TextEditor clickOut, cueOut, warn, alert;
     juce::ComboBox countIn;
     juce::ToggleButton ram { "Load songs into RAM (instant starts, gapless jumps, no disk hiccups; uses more memory)" };
@@ -757,6 +794,7 @@ LiveComponent::LiveComponent()
     opts.folderName = "ShedLive";
     props.setStorageParameters (opts);
     auto& settings = getSettings();
+    applyTheme (settings.getIntValue ("theme", 1));
 
     formats.registerBasicFormats();
 
@@ -918,6 +956,8 @@ void LiveComponent::audioDeviceAboutToStart (juce::AudioIODevice* device)
 void LiveComponent::changeListenerCallback (juce::ChangeBroadcaster*)
 {
     juce::String midi = midiSink.getMainOutput().isNotEmpty() ? midiSink.getMainOutput() : juce::String ("none");
+    if (auto* d = deviceManager.getCurrentAudioDevice())
+        SongEditor::setOutputCount (d->getActiveOutputChannels().countNumberOfSetBits());
     if (auto* d = deviceManager.getCurrentAudioDevice())
         deviceLabel.setText (d->getTypeName() + ": " + d->getName() + "  |  " + juce::String (d->getActiveOutputChannels().countNumberOfSetBits())
                                  + " outs @ " + juce::String ((int) d->getCurrentSampleRate()) + " Hz  |  MIDI: " + midi,
@@ -1091,6 +1131,20 @@ void LiveComponent::addProblems (const juce::StringArray& p)
 }
 
 //==============================================================================
+void LiveComponent::setTheme (int mode)
+{
+    getSettings().setValue ("theme", mode);
+    getSettings().saveIfNeeded();
+    applyTheme (mode);
+    if (auto* top = getTopLevelComponent())
+    {
+        if (auto* w = dynamic_cast<juce::DocumentWindow*> (top)) w->setBackgroundColour (bg);
+        top->sendLookAndFeelChange();
+        top->repaint();
+    }
+    repaint();
+}
+
 void LiveComponent::paint (juce::Graphics& g)
 {
     g.fillAll (bg);

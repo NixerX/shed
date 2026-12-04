@@ -22,6 +22,10 @@ public:
     void resized() override;
     void paint (juce::Graphics&) override;
 
+    // The selected interface's output count; fills the Out dropdowns (singles and stereo pairs).
+    static void setOutputCount (int numOutputs);
+    static int outputCount();
+
     void detectTempo();   // guess BPM + bar 1 (runs in the background)
     void findBarOne();    // bar 1 only, with the BPM that's typed in
 

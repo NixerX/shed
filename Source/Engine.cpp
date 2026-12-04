@@ -177,6 +177,7 @@ void Engine::clearProject()
     bpm = 120.0;
     masterGainDb = 0.0f;
     colourIndex = 0;
+    regions.clear();
     sendChangeMessage();
 }
 
@@ -904,7 +905,8 @@ void Engine::renderTracks (int n, int64 pos, bool play, const float* const* inpu
 
 //==============================================================================
 bool Engine::render (const std::vector<RenderTarget>& targets, int onlyTrack, int mp3QualityIndex,
-                     const File& lameExe, std::function<bool (double)> progress, String& error)
+                     const File& lameExe, std::function<bool (double)> progress, String& error,
+                     double startSeconds, double endSeconds)
 {
     std::vector<std::unique_ptr<AudioFormatWriter>> writers;
 
@@ -961,8 +963,10 @@ bool Engine::render (const std::vector<RenderTarget>& targets, int onlyTrack, in
             t->needNotesOff = true;
         }
 
-        const int64 total = (int64) ((getProjectEndSeconds() + 2.0) * sampleRate);
-        int64 pos = 0;
+        const int64 total = endSeconds > 0.0 ? (int64) (endSeconds * sampleRate)
+                                             : (int64) ((getProjectEndSeconds() + 2.0) * sampleRate);
+        const int64 first = jmax ((int64) 0, (int64) (startSeconds * sampleRate));
+        int64 pos = first;
         while (pos < total)
         {
             const int n = (int) jmin ((int64) blockSize, total - pos);
@@ -971,7 +975,7 @@ bool Engine::render (const std::vector<RenderTarget>& targets, int onlyTrack, in
                 w->writeFromAudioSampleBuffer (master, 0, n);
             pos += n;
 
-            if (progress && ! progress ((double) pos / (double) total))
+            if (progress && ! progress ((double) (pos - first) / (double) jmax ((int64) 1, total - first)))
             {
                 cancelled = true;
                 break;
@@ -1023,6 +1027,8 @@ std::unique_ptr<XmlElement> Engine::saveProject() const
         te->setAttribute ("solo", t->solo);
         te->setAttribute ("monitor", t->monitor);
         te->setAttribute ("input", t->inputChannel);
+        te->setAttribute ("liveOut", t->liveOut);
+        te->setAttribute ("midiCh", t->midiChannel);
 
         for (auto& slot : t->plugins)
         {
@@ -1060,6 +1066,8 @@ std::unique_ptr<XmlElement> Engine::saveProject() const
             }
         }
     }
+    for (auto& r : regions)
+        xml->addChildElement (songmap::regionToXml (r).release());
     return xml;
 }
 
@@ -1089,6 +1097,8 @@ bool Engine::loadProject (const XmlElement& xml, StringArray& problems)
             t->solo = te->getBoolAttribute ("solo");
             t->monitor = te->getBoolAttribute ("monitor");
             t->inputChannel = te->getIntAttribute ("input", -1);
+            t->liveOut = te->getStringAttribute ("liveOut");
+            t->midiChannel = juce::jlimit (1, 16, te->getIntAttribute ("midiCh", 1));
         }
 
         for (auto* pe : te->getChildWithTagNameIterator ("Plugin"))
@@ -1139,6 +1149,9 @@ bool Engine::loadProject (const XmlElement& xml, StringArray& problems)
                                       ne->getDoubleAttribute ("s"), ne->getDoubleAttribute ("l", 1.0) });
         }
     }
+
+    for (auto* re : xml.getChildWithTagNameIterator ("Region"))
+        regions.push_back (songmap::regionFromXml (*re));
 
     sendChangeMessage();
     return true;

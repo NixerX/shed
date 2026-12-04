@@ -23,10 +23,27 @@ juce::String num (double v, int decimals = 3)
     return s;
 }
 
+
+int g_outputCount = 0;
+
+// Editable dropdown of the interface's outputs: pick one, or type something like "3-4" or "17".
+void setupOutBox (juce::ComboBox& b, const juce::String& value, const juce::String& hint)
+{
+    b.setEditableText (true);
+    b.setTextWhenNothingSelected (hint);
+    int id = 1;
+    for (int i = 1; i <= g_outputCount; ++i)      b.addItem (juce::String (i), id++);
+    for (int i = 1; i + 1 <= g_outputCount; i += 2) b.addItem (juce::String (i) + "-" + juce::String (i + 1), id++);
+    b.setText (value, juce::dontSendNotification);
+}
+
 const char* pulseNames[] = { "Quarter", "Eighth", "Dotted quarter", "Half" };
 } // namespace
 
 //==============================================================================
+void SongEditor::setOutputCount (int n) { g_outputCount = n; }
+int SongEditor::outputCount() { return g_outputCount; }
+
 struct SongEditor::TempoRow : public juce::Component
 {
     juce::TextEditor bar, bpm, sig;
@@ -75,7 +92,8 @@ struct SongEditor::TempoRow : public juce::Component
 
 struct SongEditor::StemRow : public juce::Component
 {
-    juce::TextEditor name, out, gain;
+    juce::TextEditor name, gain;
+    juce::ComboBox out;
     juce::Label file;
     juce::Slider fader { juce::Slider::LinearHorizontal, juce::Slider::NoTextBox };
     juce::ToggleButton mute { "Mute" }, pad { "Pad -12" };
@@ -86,7 +104,7 @@ struct SongEditor::StemRow : public juce::Component
     explicit StemRow (const StemDef& d) : filePath (d.file)
     {
         setupEditor (name, d.name, "name");
-        setupEditor (out, outsToString (d.outs) == "-" ? juce::String() : outsToString (d.outs), "out");
+        setupOutBox (out, outsToString (d.outs) == "-" ? juce::String() : outsToString (d.outs), "out");
         setupEditor (gain, num (d.gainDb, 1), "0");
         file.setText (juce::File::createFileWithoutCheckingPath (d.file).getFileName(), juce::dontSendNotification);
         file.setColour (juce::Label::textColourId, dim);
@@ -188,7 +206,12 @@ public:
     juce::TextButton addMarker { "+ Marker" };
     // click
     juce::ComboBox clickMode, clickPattern;
-    juce::TextEditor clickOut, clickGain, accentHz, beatHz, cueOut;
+    juce::TextEditor clickGain, accentHz, beatHz;
+    juce::ComboBox clickOut, cueOut, clickOut2, clickPattern2;
+    juce::TextEditor clickGain2;
+    juce::Slider clickFader { juce::Slider::LinearHorizontal, juce::Slider::NoTextBox },
+                 clickFader2 { juce::Slider::LinearHorizontal, juce::Slider::NoTextBox };
+    juce::ToggleButton secondary { "Secondary click" };
     juce::ToggleButton accentOne { "Accent beat 1" }, accentPulse { "Quieter subdivisions" };
     juce::Label clickFile;
     juce::TextButton chooseClickFile { "Click file..." };
@@ -223,8 +246,11 @@ SongEditor::SongEditor (juce::AudioFormatManager& fm, SongDef def, bool newSong,
     content = std::make_unique<Content>();
     auto& c = *content;
 
-    for (auto* e : { &c.name, &c.gap, &c.warnSec, &c.alertSec, &c.startOffset, &c.clickOut, &c.clickGain, &c.accentHz, &c.beatHz, &c.cueOut })
+    for (auto* e : { &c.name, &c.gap, &c.warnSec, &c.alertSec, &c.startOffset, &c.clickGain, &c.accentHz, &c.beatHz, &c.clickGain2 })
         c.addAndMakeVisible (e);
+    for (auto* e : { &c.clickOut, &c.cueOut, &c.clickOut2, &c.clickPattern2 })
+        c.addAndMakeVisible (e);
+    c.addAndMakeVisible (c.clickFader); c.addAndMakeVisible (c.clickFader2); c.addAndMakeVisible (c.secondary);
     for (auto* b : { &c.addTempo, &c.detect, &c.times2, &c.div2, &c.findBar1, &c.addStems, &c.addMarker,
                      &c.chooseClickFile, &c.chooseMidi, &c.clearMidi })
         c.addAndMakeVisible (b);
@@ -394,9 +420,24 @@ void SongEditor::load (const SongDef& d)
     c.clickMode.setSelectedId (d.click.mode == ClickDef::Mode::File ? 2 : d.click.mode == ClickDef::Mode::Off ? 3 : 1,
                                juce::dontSendNotification);
     c.clickPattern.setSelectedId (juce::jlimit (0, 4, d.click.subdiv) + 1, juce::dontSendNotification);
-    setupEditor (c.clickOut, d.click.outs.empty() ? juce::String() : outsToString (d.click.outs), "default");
-    setupEditor (c.cueOut, d.cueOuts.empty() ? juce::String() : outsToString (d.cueOuts), "with click");
+    c.clickOut.clear (juce::dontSendNotification); c.cueOut.clear (juce::dontSendNotification); c.clickOut2.clear (juce::dontSendNotification);
+    setupOutBox (c.clickOut, d.click.outs.empty() ? juce::String() : outsToString (d.click.outs), "default");
+    setupOutBox (c.cueOut, d.cueOuts.empty() ? juce::String() : outsToString (d.cueOuts), "with click");
+    setupOutBox (c.clickOut2, d.click.outs2.empty() ? juce::String() : outsToString (d.click.outs2), "same as main");
     setupEditor (c.clickGain, num (d.click.gainDb, 1), "-6");
+    setupEditor (c.clickGain2, num (d.click.gainDb2, 1), "-12");
+    for (auto [fader, box] : { std::pair<juce::Slider*, juce::TextEditor*> { &c.clickFader, &c.clickGain }, { &c.clickFader2, &c.clickGain2 } })
+    {
+        fader->setRange (-6.0, 6.0, 0.1);
+        fader->setDoubleClickReturnValue (true, 0.0);
+        fader->setValue (juce::jlimit (-6.0, 6.0, box->getText().getDoubleValue()), juce::dontSendNotification);
+        fader->onValueChange = [fader, box] { box->setText (num (fader->getValue(), 1), juce::dontSendNotification); };
+        box->onTextChange = [fader, box] { fader->setValue (juce::jlimit (-6.0, 6.0, box->getText().getDoubleValue()), juce::dontSendNotification); };
+    }
+    c.secondary.setToggleState (d.click.secondary, juce::dontSendNotification);
+    c.clickPattern2.clear (juce::dontSendNotification);
+    c.clickPattern2.addItemList ({ "Auto", "1 per beat", "2 per beat", "3 per beat", "4 per beat" }, 1);
+    c.clickPattern2.setSelectedId (juce::jlimit (0, 4, d.click.subdiv2) + 1, juce::dontSendNotification);
     setupEditor (c.accentHz, num (d.click.accentHz, 0), "1600");
     setupEditor (c.beatHz, num (d.click.beatHz, 0), "1100");
     c.accentOne.setToggleState (d.click.accentOne, juce::dontSendNotification);
@@ -449,6 +490,10 @@ SongDef SongEditor::collect() const
     d.click.outs = outsFromString (c.clickOut.getText());
     d.cueOuts = outsFromString (c.cueOut.getText());
     d.click.gainDb = (float) c.clickGain.getText().getDoubleValue();
+    d.click.secondary = c.secondary.getToggleState();
+    d.click.outs2 = outsFromString (c.clickOut2.getText());
+    d.click.gainDb2 = (float) c.clickGain2.getText().getDoubleValue();
+    d.click.subdiv2 = juce::jmax (0, c.clickPattern2.getSelectedId() - 1);
     d.click.accentHz = (float) juce::jlimit (100.0, 8000.0, c.accentHz.getText().getDoubleValue() > 0 ? c.accentHz.getText().getDoubleValue() : 1600.0);
     d.click.beatHz = (float) juce::jlimit (100.0, 8000.0, c.beatHz.getText().getDoubleValue() > 0 ? c.beatHz.getText().getDoubleValue() : 1100.0);
     d.click.accentOne = c.accentOne.getToggleState();
@@ -525,9 +570,16 @@ void SongEditor::layoutContent()
 
     heading ("Click and cues");
     label ("Click", x0, 50);          place (c.clickMode, x0 + 50, 130);
-    label ("Out", x0 + 196, 36);      place (c.clickOut, x0 + 232, 70);
-    label ("dB", x0 + 316, 30);       place (c.clickGain, x0 + 346, 50);
-    label ("Cues out", x0 + 412, 70); place (c.cueOut, x0 + 482, 80);
+    label ("Out", x0 + 196, 36);      place (c.clickOut, x0 + 232, 80);
+    place (c.clickFader, x0 + 320, 150);
+    place (c.clickGain, x0 + 474, 50);
+    label ("Cues out", x0 + 540, 70); place (c.cueOut, x0 + 610, 80);
+    y += rowH;
+    place (c.secondary, x0, 130);
+    label ("Out", x0 + 196, 36);      place (c.clickOut2, x0 + 232, 80);
+    place (c.clickFader2, x0 + 320, 150);
+    place (c.clickGain2, x0 + 474, 50);
+    place (c.clickPattern2, x0 + 540, 150);
     y += rowH;
     label ("Pattern", x0, 60);        place (c.clickPattern, x0 + 60, 240);
     place (c.accentOne, x0 + 312, 130);

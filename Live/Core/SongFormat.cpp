@@ -400,6 +400,11 @@ bool SongDef::load (const juce::File& where, juce::String& error)
         click.accentPulse = (bool) get (c, "accentPulse", true);
         click.accentHz = (float) (double) get (c, "accentHz", 1600.0);
         click.beatHz = (float) (double) get (c, "beatHz", 1100.0);
+        click.secondary = (bool) get (c, "secondary", false);
+        click.outs2 = outsFromVar (get (c, "out2"));
+        click.gainDb2 = (float) (double) get (c, "gainDb2", -12.0);
+        click.subdiv2 = juce::jlimit (0, 8, (int) get (c, "subdiv2", 2));
+        click.hz2 = (float) (double) get (c, "hz2", 800.0);
     }
 
     auto cue = get (root, "cues");
@@ -494,6 +499,14 @@ juce::var SongDef::toVar() const
     c->setProperty ("accentPulse", click.accentPulse);
     c->setProperty ("accentHz", click.accentHz);
     c->setProperty ("beatHz", click.beatHz);
+    if (click.secondary)
+    {
+        c->setProperty ("secondary", true);
+        c->setProperty ("out2", outsToVar (click.outs2));
+        c->setProperty ("gainDb2", click.gainDb2);
+        c->setProperty ("subdiv2", click.subdiv2);
+        c->setProperty ("hz2", click.hz2);
+    }
     root->setProperty ("click", juce::var (c));
 
     auto* cu = new juce::DynamicObject();

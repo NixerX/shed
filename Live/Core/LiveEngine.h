@@ -87,6 +87,8 @@ public:
     bool generateClick = true;
     Outs clickOuts;
     float clickGain = 0.5f;
+    Outs clickOuts2;
+    float clickGain2 = 0.25f;
     ClickDef click;
 
     juce::String sectionAt (juce::int64 pos) const;
@@ -184,7 +186,8 @@ private:
     juce::AudioBuffer<float> scratch;
     juce::MidiBuffer midiOut;
 
-    struct ClickVoice { double phase = 0, freq = 1000; int remaining = 0, total = 1; float amp = 0; } click;
+    struct ClickVoice { double phase = 0, freq = 1000; int remaining = 0, total = 1; float amp = 0; };
+    ClickVoice click, click2;
 
     juce::int64 bedPos = 0;
     juce::int64 bedFadeTotal = 0, bedFadeRemain = -1, bedFadeIn = 0;

@@ -71,6 +71,7 @@ public:
     bool keyPressed (const juce::KeyPress&) override;
 
     void openSet (const juce::File&);
+    void setTheme (int mode);   // 0 follow system, 1 dark, 2 light
     void trigger (Action);
 
     // ---- used by the settings pages ----

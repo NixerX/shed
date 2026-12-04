@@ -115,14 +115,22 @@ and lights, and a setlist you run from a foot controller.
     the main screen. Tick Vamp to loop that section until someone hits Continue.
 
   Click and cues
-    Generated / audio file / off, output (blank = default), level, pattern
-    (auto, or 1-4 clicks per beat), accent beat 1, quieter subdivisions, pitch.
+    Generated / audio file / off, output (pick from the list or type, blank =
+    default), level slider (-6 to +6 dB, double-click for 0, box for exact),
+    pattern (auto, or 1-4 clicks per beat), accent beat 1, quieter subdivisions,
+    pitch.
+    Secondary click: tick it for a second generated click with its own output,
+    level, pattern and pitch (e.g. eighth-note ticks to the drummer's mix only).
+    The Out dropdowns list the selected interface's outputs: singles and
+    stereo pairs.
 
   MIDI
     The song's MIDI file (program changes for the Kemper, light cues...).
-    Anything at the very start of the file goes out the moment Play is hit,
-    before the count-in, so gear has time to switch. Below that: per-channel
-    routing for this song only.
+    The MIDI file is timed against the audio files, so export both from the same
+    start (the lead-in bar included) and they line up wherever bar 1 is.
+    Anything before bar 1, and anything at the very start of the file, goes out
+    the moment Play is hit, before the count-in, so gear has time to switch.
+    Below that: per-channel routing for this song only.
 
   Save writes the song file. For an import, it copies everything into your library.
 
@@ -177,8 +185,47 @@ and lights, and a setlist you run from a foot controller.
   Defaults) so it's always the same channel on the mixer.
 
 
-8. TROUBLESHOOTING
-------------------
+8. MAKING SONGS IN SHED
+-----------------------
+
+  Shed (the DAW in the same download) can author songs and export them straight
+  into Shed Live.
+
+  Songs menu > New song at playhead      marks a song (a "region") on the timeline.
+  Songs menu > Songs & markers...        name, where bar 1 is, where it ends, tempo
+                                         and time signature changes, markers, what
+                                         happens at the end, count-in, and MIDI
+                                         program changes / CCs by bar.
+  Track right-click > Shed Live output   which output a track's stem goes to (blank =
+                                         automatic pairs in track order). MIDI tracks
+                                         get a MIDI channel instead.
+  Songs menu > Export to Shed Live...    tick songs, name the set, pick your library
+                                         folder. Each song becomes a folder with
+                                         stems rendered from its bar 1, its MIDI file
+                                         and its .json, plus a set file in the order
+                                         shown.
+  Songs menu > Import Shed Live set...   brings a set or song back into Shed as songs.
+  Songs menu > Import / Export Reaper session   .RPP files: tracks, audio clips, tempo,
+                                         markers and regions. Effects, automation and
+                                         MIDI items are not carried over.
+
+  Tempo and MIDI lines in Songs & markers are typed as text, one per line:
+      Tempo    bar  bpm  signature     1  190  4/4     33  200  4/4
+      Markers  bar  name  [vamp]       17  Chorus      1  Intro  vamp
+      MIDI     bar  PC  ch  program    0.5  PC  6  21
+               bar  CC  ch  cc  value  1  CC  6  50  127
+  Bars before 1 (0.5 above) fire the moment Play is hit in Shed Live.
+
+
+9. APPEARANCE
+-------------
+
+  Settings > Defaults > Appearance: Follow system, Dark or Light. Shed has the
+  same choice under Options > Appearance.
+
+
+10. TROUBLESHOOTING
+-------------------
 
   No sound           Settings > Audio: right device, outputs turned on? Do the
                      stems' Out numbers exist on that device?

@@ -1,3 +1,4 @@
+#include "Theme.h"
 #include "ArrangeView.h"
 
 using namespace juce;
@@ -107,7 +108,7 @@ public:
     void paint (Graphics& g) override
     {
         const bool sel = view.getSelectedTrack() == engine.indexOf (&t);
-        g.fillAll (sel ? Colour (0xff45454d) : Colour (0xff36363c));
+        g.fillAll (sel ? shedtheme::headerSel() : shedtheme::header());
         g.setColour (t.colour);
         g.fillRect (0, 0, 5, getHeight());
         g.setColour (Colours::black.withAlpha (0.5f));
@@ -155,14 +156,40 @@ public:
         {
             PopupMenu m;
             m.addItem (1, "Rename");
+            m.addItem (3, t.type == TrackType::Audio ? "Shed Live output..." : "Shed Live MIDI channel...");
+            m.addSeparator();
             m.addItem (2, "Delete track");
             m.showMenuAsync (PopupMenu::Options(), [safe = SafePointer<TrackHeader> (this)] (int r)
             {
                 if (safe == nullptr) return;
                 if (r == 1) safe->name.showEditor();
                 if (r == 2 && safe->view.onDeleteTrack) safe->view.onDeleteTrack (safe->engine.indexOf (&safe->t));
+                if (r == 3) safe->askLiveSetting();
             });
         }
+    }
+
+    // Per-track setting for Shed Live: the stem's output (audio) or the MIDI channel (MIDI)
+    void askLiveSetting()
+    {
+        const bool audio = t.type == TrackType::Audio;
+        auto* w = new AlertWindow (audio ? "Shed Live output" : "Shed Live MIDI channel",
+                                   audio ? "Which Shed Live output should this track's stem go to? Examples: 3-4, 17.\nLeave empty for automatic (pairs in track order)."
+                                         : "MIDI channel (1-16) for this track's notes when exporting to Shed Live.",
+                                   MessageBoxIconType::NoIcon);
+        w->addTextEditor ("v", audio ? t.liveOut : String (t.midiChannel), "");
+        w->addButton ("OK", 1, KeyPress (KeyPress::returnKey));
+        w->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+        w->enterModalState (true, ModalCallbackFunction::create ([safe = SafePointer<TrackHeader> (this), w] (int r)
+        {
+            if (r == 1 && safe != nullptr)
+            {
+                const auto v = w->getTextEditorContents ("v").trim();
+                if (safe->t.type == TrackType::Audio) safe->t.liveOut = v;
+                else safe->t.midiChannel = jlimit (1, 16, v.getIntValue());
+            }
+            delete w;
+        }), false);
     }
 
     void showFxMenu()
@@ -249,7 +276,7 @@ public:
 
     void paint (Graphics& g) override
     {
-        g.fillAll (Colour (0xff232327));
+        g.fillAll (shedtheme::ruler());
         const double ppb = view.pixelsPerBeat;
         int barStep = 1;
         while (barStep * 4 * ppb < 60.0) barStep *= 2;
@@ -265,13 +292,37 @@ public:
             {
                 g.setColour (Colours::grey);
                 g.drawVerticalLine ((int) x, 8.0f, (float) getHeight());
-                g.setColour (Colours::lightgrey);
+                g.setColour (shedtheme::text());
                 g.drawText (String (bar + 1), (int) x + 3, 2, 40, 14, Justification::left);
             }
             else if (ppb * 4 > 8)
             {
                 g.setColour (Colours::grey.withAlpha (0.4f));
                 g.drawVerticalLine ((int) x, 16.0f, (float) getHeight());
+            }
+        }
+
+        // regions (songs) and their markers
+        for (auto& r : engine.getRegions())
+        {
+            const double x0 = view.beatToX (engine.secondsToBeats (r.startSec));
+            const double endSec = r.endSec > r.startSec ? r.endSec : engine.getProjectEndSeconds();
+            const double x1 = view.beatToX (engine.secondsToBeats (endSec));
+            if (x1 < 0 || x0 > getWidth()) continue;
+            g.setColour (Colour (0xffff7a1a).withAlpha (0.28f));
+            g.fillRect ((float) x0, 0.0f, (float) jmax (2.0, x1 - x0), 9.0f);
+            g.setColour (Colour (0xffff7a1a));
+            g.fillRect ((float) x0, 0.0f, 2.0f, (float) getHeight());
+            g.setFont (10.0f);
+            g.drawText (r.name, (int) x0 + 4, 0, (int) jmax (30.0, x1 - x0), 9, Justification::left);
+            for (auto& m : r.markers)
+            {
+                const double mx = view.beatToX (engine.secondsToBeats (r.startSec + r.barToSec (m.bar)));
+                if (mx < 0 || mx > getWidth()) continue;
+                g.setColour (Colour (0xff3ec7ff));
+                g.fillRect ((float) mx, 9.0f, 1.5f, (float) getHeight() - 9.0f);
+                g.setFont (10.0f);
+                g.drawText (m.name, (int) mx + 3, 11, 90, 11, Justification::left);
             }
         }
 
@@ -351,13 +402,13 @@ public:
     void paint (Graphics& g) override
     {
         auto& tracks = engine.getTracks();
-        g.fillAll (Colour (0xff26262a));
+        g.fillAll (shedtheme::lane());
 
         for (int i = 0; i < tracks.size(); ++i)
         {
             const int y = rowTop (i);
             if (y > getHeight() || y + ArrangeView::trackHeight < 0) continue;
-            g.setColour (i == view.getSelectedTrack() ? Colour (0xff34343b) : (i % 2 ? Colour (0xff2c2c31) : Colour (0xff2f2f34)));
+            g.setColour (i == view.getSelectedTrack() ? shedtheme::laneSel() : (i % 2 ? shedtheme::laneOdd() : shedtheme::laneEven()));
             g.fillRect (0, y, getWidth(), ArrangeView::trackHeight);
             g.setColour (Colours::black.withAlpha (0.4f));
             g.drawHorizontalLine (y + ArrangeView::trackHeight - 1, 0.0f, (float) getWidth());
@@ -375,9 +426,9 @@ public:
             if (beat < 0) continue;
             const bool isBar = beat % 4 == 0;
             if (isBar && (beat / 4) % barStep == 0)
-                g.setColour (Colours::white.withAlpha (0.13f));
+                g.setColour (shedtheme::text().withAlpha (0.13f));
             else if (! isBar && ppb >= 12)
-                g.setColour (Colours::white.withAlpha (0.04f));
+                g.setColour (shedtheme::text().withAlpha (0.06f));
             else
                 continue;
             g.drawVerticalLine ((int) x, 0.0f, (float) contentBottom);
@@ -764,7 +815,7 @@ void ArrangeView::resized()
 
 void ArrangeView::paint (Graphics& g)
 {
-    g.fillAll (Colour (0xff2a2a2f));
+    g.fillAll (shedtheme::panel());
     g.setColour (Colour (0xff1f1f23));
     g.fillRect (0, 0, headerWidth, rulerHeight);
     g.setColour (Colours::grey);

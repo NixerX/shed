@@ -41,7 +41,12 @@ target_sources(Shed PRIVATE
     Source/Engine.cpp
     Source/ArrangeView.cpp
     Source/PianoRoll.cpp
-    Source/MainComponent.cpp)
+    Source/MainComponent.cpp
+    Source/SongMap.cpp
+    Source/LiveExport.cpp
+    Source/RegionsEditor.cpp
+    Source/Reaper.cpp
+    Live/Core/SongFormat.cpp)
 
 target_compile_definitions(Shed PRIVATE
     JUCE_WEB_BROWSER=0

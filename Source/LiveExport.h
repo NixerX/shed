@@ -12,4 +12,7 @@ namespace liveexport
     // Brings a Shed Live set (or a single song folder / song json) into the project, one region per song,
     // after the current end of the project. Returns false and fills `report` if nothing could be read.
     bool importLiveSet (Engine&, const juce::File& setOrSongFile, juce::String& report);
+
+    // The MIDI file for one song: note clips, clip PC/CC (on each track's channel) and the song's typed events.
+    bool writeSongMidi (Engine&, const Region&, double endSec, const juce::File& dest);
 }

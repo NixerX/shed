@@ -145,6 +145,7 @@ MainComponent::MainComponent (ApplicationProperties& props) : appProps (props), 
         static const double divs[] = { 0.0, 4.0, 1.0, 0.5, 0.25, 0.125, 2.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0 };
         const int i = jlimit (0, 8, gridBox.getSelectedId() - 1);
         arrange.gridDiv = divs[i];
+        arrange.gridIndex = i;
         appProps.getUserSettings()->setValue ("grid", i);
         arrange.repaint();
     };
@@ -194,6 +195,8 @@ MainComponent::MainComponent (ApplicationProperties& props) : appProps (props), 
     arrange.onOpenPianoRoll = [this] (MidiClip* c) { openPianoRoll (c); };
     arrange.onMidiClipAboutToBeDeleted = [this] (MidiClip* c) { closePianoRollFor (c); };
     arrange.onDeleteTrack = [this] (int i) { deleteTrack (i); };
+    arrange.onGridChosen = [this] (int i) { gridBox.setSelectedId (i + 1, sendNotificationSync); };
+    arrange.onSnapToggled = [this] { snapB.setToggleState (! snapB.getToggleState(), sendNotificationSync); };
     arrange.onReaperDropped = [this] (const File& f) { confirmDiscard ([this, f] { openReaperAsProject (f); }); };
     arrange.onOpenPlugin = [this] (Track& t, int s) { openPluginWindow (t, s); };
     arrange.onRemovePlugin = [this] (Track& t, int s) { removePlugin (t, s); };
@@ -362,6 +365,9 @@ bool MainComponent::keyPressed (const KeyPress& k)
     if (code == KeyPress::spaceKey)  { if (engine.isPlaying()) engine.stop(); else engine.play(); return true; }
     if (code == KeyPress::homeKey)   { engine.setPosition (0); return true; }
     if (code == KeyPress::deleteKey || code == KeyPress::backspaceKey) { arrange.deleteSelectedClip(); return true; }
+    if (mods.isShiftDown() && code == 'R') { arrange.regionFromSelection(); return true; }
+    if (code == KeyPress::escapeKey) { arrange.clearTimeSelection(); arrange.clearClipSelection(); arrange.repaint(); return true; }
+    if (ch == 'm') { arrange.addMarker(); return true; }
     if (ch == 'r') { engine.toggleRecord(); return true; }
     if (ch == 's') { arrange.splitAtPlayhead(); return true; }
     if (ch == 'c') { clickB.setToggleState (! clickB.getToggleState(), sendNotificationSync); return true; }
@@ -787,16 +793,21 @@ void MainComponent::showShortcuts()
         "Space - play / pause\n"
         "R - record armed tracks\n"
         "Home - go to start\n"
-        "S - split clip(s) at playhead\n"
-        "Del - delete selected clip\n"
+        "S - split at playhead (or at both edges of the time selection)\n"
+        "Del - delete selected clip(s)\n"
+        "M - add a marker (playhead, or start of the selection)\n"
+        "Shift+R - new song from the time selection\n"
+        "Esc - clear selections\n"
         "C - metronome on/off\n"
         "+ / - (or Ctrl+wheel) - zoom\n"
-        "Shift+wheel - scroll horizontally\n"
-        "Shift while dragging - ignore snap\n\n"
+        "Shift+wheel - scroll horizontally\n\n"
+        "Drag on empty timeline - time selection\n"
+        "Click a bar number, Shift+click another - select those bars\n"
+        "Shift+click clips - select several\n"
         "Double-click an empty MIDI lane - new clip\n"
-        "Double-click a MIDI clip - piano roll\n"
+        "Double-click a MIDI clip - piano roll (PC / CC lanes at the bottom)\n"
         "Drag a clip's right edge - trim / extend\n"
-        "Drop audio files onto the lanes to import\n\n"
+        "Right-click the timeline - grid, snap, songs, markers\n\n"
         "Ctrl+T / Ctrl+M - add audio / MIDI track\n"
         "Ctrl+S save, Ctrl+O open, Ctrl+E export, Ctrl+I import");
 }

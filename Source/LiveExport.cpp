@@ -16,12 +16,26 @@ bool isStemTrack (const Track& t)
 
 // The MIDI file for a region: note clips from the MIDI tracks plus its program changes / CCs.
 // Written at 120 bpm with 960 ticks per quarter so Shed Live's seconds come out exact.
-bool writeMidi (Engine& engine, const Region& r, double endSec, const File& dest)
+} // namespace
+
+namespace liveexport
+{
+bool writeSongMidi (Engine& engine, const Region& r, double endSec, const File& dest)
 {
     MidiMessageSequence seq;
     seq.addEvent (MidiMessage::tempoMetaEvent (500000), 0.0);
     constexpr double ticksPerSec = 1920.0;
     int count = 0;
+
+    // events a little before bar 1 count as lead-in switches, but never ones from the previous song
+    double leadIn = engine.beatsToSeconds (16.0);
+    for (auto& other : engine.getRegions())
+    {
+        const double oEnd = other.endSec > other.startSec ? other.endSec : engine.getProjectEndSeconds();
+        if (oEnd <= r.startSec + 1.0e-6 && &other != &r)
+            leadIn = jmin (leadIn, r.startSec - oEnd);
+    }
+    leadIn = jmax (0.0, leadIn - 0.001);
 
     for (auto* t : engine.getTracks())
     {
@@ -34,6 +48,18 @@ bool writeMidi (Engine& engine, const Region& r, double endSec, const File& dest
                 if (s < 0.0 || s > endSec - r.startSec) continue;
                 seq.addEvent (MidiMessage::noteOn (t->midiChannel, n.note, (uint8) n.velocity), s * ticksPerSec);
                 seq.addEvent (MidiMessage::noteOff (t->midiChannel, n.note), jmax (s + 0.01, e) * ticksPerSec);
+                ++count;
+            }
+        for (auto* c : t->midiClips)
+            for (auto& k : c->ctls)
+            {
+                if (k.start >= c->length) continue;
+                const double s = engine.beatsToSeconds (c->start + k.start) - r.startSec;
+                // anything just before bar 1 (a lead-in switch) still goes out, at the very start
+                if (s < -leadIn || s >= endSec - r.startSec) continue;
+                seq.addEvent (k.type == MidiCtl::ProgramChange ? MidiMessage::programChange (t->midiChannel, k.value)
+                                                               : MidiMessage::controllerEvent (t->midiChannel, k.number, k.value),
+                              jmax (0.0, s) * ticksPerSec);
                 ++count;
             }
     }
@@ -55,6 +81,10 @@ bool writeMidi (Engine& engine, const Region& r, double endSec, const File& dest
     FileOutputStream out (dest);
     return out.openedOk() && mf.writeTo (out);
 }
+} // namespace liveexport
+
+namespace
+{
 
 //==============================================================================
 class ExportJob : public ThreadWithProgressWindow
@@ -132,7 +162,7 @@ public:
                     song.midiRoutes[(size_t) jlimit (0, 15, t->midiChannel - 1)] = t->liveMidiDevice;
 
             const auto midiName = File::createLegalFileName (song.name) + ".mid";
-            if (writeMidi (engine, r, endSec, song.folder.getChildFile (midiName)))
+            if (liveexport::writeSongMidi (engine, r, endSec, song.folder.getChildFile (midiName)))
                 song.midiFile = midiName;
 
             String err;
@@ -190,7 +220,7 @@ void exportRegions (Engine& engine, const std::vector<int>& idx, const File& out
 }
 
 //==============================================================================
-static void importMidi (Engine& engine, const SongDef& def, Region& region, double startSec)
+static void importMidi (Engine& engine, const SongDef& def, Region&, double startSec)
 {
     const auto f = def.folder.getChildFile (def.midiFile);
     FileInputStream in (f);
@@ -198,53 +228,60 @@ static void importMidi (Engine& engine, const SongDef& def, Region& region, doub
     if (! in.openedOk() || ! mf.readFrom (in)) return;
     mf.convertTimestampTicksToSeconds();
 
-    std::map<int, Track*> byChannel;
-    std::map<std::pair<int, int>, std::pair<double, int>> open;   // (channel, note) -> start, velocity
+    // per channel: notes and program changes / CCs, in seconds from bar 1 (lead-in events can be negative)
+    struct Ch { std::vector<std::tuple<double, double, int, int>> notes; std::vector<std::pair<double, MidiCtl>> ctls; };
+    std::map<int, Ch> chans;
+    std::map<std::pair<int, int>, std::pair<double, int>> open;
 
-    auto trackFor = [&] (int ch) -> Track*
+    for (int ti = 0; ti < mf.getNumTracks(); ++ti)
+        if (auto* seq = mf.getTrack (ti))
+            for (auto* e : *seq)
+            {
+                const auto& m = e->message;
+                const double sec = m.getTimeStamp() - def.startOffsetSec;
+                if (m.isProgramChange())
+                    chans[m.getChannel()].ctls.push_back ({ sec, { MidiCtl::ProgramChange, 0, m.getProgramChangeNumber(), 0.0 } });
+                else if (m.isController())
+                    chans[m.getChannel()].ctls.push_back ({ sec, { MidiCtl::CC, m.getControllerNumber(), m.getControllerValue(), 0.0 } });
+                else if (m.isNoteOn())
+                    open[{ m.getChannel(), m.getNoteNumber() }] = { sec, (int) m.getVelocity() };
+                else if (m.isNoteOff())
+                {
+                    auto it = open.find ({ m.getChannel(), m.getNoteNumber() });
+                    if (it == open.end()) continue;
+                    chans[m.getChannel()].notes.push_back ({ it->second.first, sec, m.getNoteNumber(), it->second.second });
+                    open.erase (it);
+                }
+            }
+
+    for (auto& [ch, data] : chans)
     {
-        auto it = byChannel.find (ch);
-        if (it != byChannel.end()) return it->second;
+        double first = 0.0, last = 0.0;
+        for (auto& n : data.notes) { first = jmin (first, std::get<0> (n)); last = jmax (last, std::get<1> (n)); }
+        for (auto& k : data.ctls)  { first = jmin (first, k.first); last = jmax (last, k.first); }
+
         auto* t = engine.addTrack (TrackType::Midi, def.name + " MIDI ch" + String (ch));
         t->midiChannel = ch;
         t->liveMidiDevice = def.midiRoutes[(size_t) jlimit (0, 15, ch - 1)];
-        byChannel[ch] = t;
-        return t;
-    };
 
-    for (int ti = 0; ti < mf.getNumTracks(); ++ti)
-    {
-        auto* seq = mf.getTrack (ti);
-        if (seq == nullptr) continue;
-        for (auto* e : *seq)
+        const double clipStart = jmax (0.0, std::floor (engine.secondsToBeats (startSec + first)));
+        const double clipEnd = std::ceil ((engine.secondsToBeats (startSec + last) + 1.0) / 4.0) * 4.0;
+        auto* c = engine.addMidiClip (*t, clipStart, jmax (4.0, clipEnd - clipStart));
+        const ScopedLock sl (engine.getLock());
+        c->name = def.name;
+        for (auto& [s, e, note, vel] : data.notes)
         {
-            const auto& m = e->message;
-            const double sec = jmax (0.0, m.getTimeStamp() - def.startOffsetSec);   // relative to bar 1
-            if (m.isProgramChange())
-                region.events.push_back ({ sec, SongEvent::ProgramChange, m.getChannel(), m.getProgramChangeNumber(), 0 });
-            else if (m.isController())
-                region.events.push_back ({ sec, SongEvent::ControlChange, m.getChannel(), m.getControllerNumber(), m.getControllerValue() });
-            else if (m.isNoteOn())
-                open[{ m.getChannel(), m.getNoteNumber() }] = { sec, (int) m.getVelocity() };
-            else if (m.isNoteOff())
-            {
-                auto it = open.find ({ m.getChannel(), m.getNoteNumber() });
-                if (it == open.end()) continue;
-                auto* t = trackFor (m.getChannel());
-                const double sBeat = engine.secondsToBeats (startSec + it->second.first);
-                const double lBeat = jmax (0.05, engine.secondsToBeats (sec - it->second.first));
-                if (t->midiClips.isEmpty())
-                    engine.addMidiClip (*t, std::floor (sBeat / 4.0) * 4.0, 4.0);
-                auto* c = t->midiClips.getLast();
-                const ScopedLock sl (engine.getLock());
-                const double rel = sBeat - c->start;
-                if (rel + lBeat > c->length) c->length = std::ceil ((rel + lBeat) / 4.0) * 4.0;
-                c->notes.push_back ({ m.getNoteNumber(), it->second.second, rel, lBeat });
-                open.erase (it);
-            }
+            const double sb = engine.secondsToBeats (startSec + s) - clipStart;
+            c->notes.push_back ({ note, vel, jmax (0.0, sb), jmax (0.05, engine.secondsToBeats (e - s)) });
         }
+        for (auto& [s, k] : data.ctls)
+        {
+            auto kk = k;
+            kk.start = jmax (0.0, engine.secondsToBeats (startSec + s) - clipStart);
+            c->ctls.push_back (kk);
+        }
+        std::stable_sort (c->ctls.begin(), c->ctls.end(), [] (auto& a, auto& b) { return a.start < b.start; });
     }
-    std::stable_sort (region.events.begin(), region.events.end(), [] (auto& a, auto& b) { return a.sec < b.sec; });
 }
 
 bool importLiveSet (Engine& engine, const File& file, String& report)

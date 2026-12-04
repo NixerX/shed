@@ -377,6 +377,14 @@ public:
             }
         }
 
+        // time selection
+        if (view.hasTimeSelection())
+        {
+            const float a = (float) view.beatToX (view.selStart), b = (float) view.beatToX (view.selEnd);
+            g.setColour (shedtheme::text().withAlpha (0.16f));
+            g.fillRect (a, (float) tempoBottom, b - a, (float) (getHeight() - tempoBottom));
+        }
+
         // a song being drawn
         if (drawing)
         {
@@ -399,7 +407,21 @@ public:
         drawing = false;
         dragRegion = -1;
         downRow = rowAt (e.y);
-        if (downRow == Bars) { mode = Seek; seek (e); return; }
+        if (downRow == Bars)
+        {
+            // click a bar number to start there; Shift+click another to select those whole bars
+            const int bar = (int) std::floor (jmax (0.0, view.xToBeat (e.x)) / 4.0);
+            if (e.mods.isShiftDown() && view.barAnchor >= 0)
+            {
+                view.setTimeSelection (jmin (view.barAnchor, bar) * 4.0, (jmax (view.barAnchor, bar) + 1) * 4.0);
+                view.repaint();
+                return;
+            }
+            view.barAnchor = bar;
+            mode = Seek;
+            seek (e);
+            return;
+        }
 
         const int ri = regionAtX (e.x);
         if (e.mods.isPopupMenu()) { popup (e, ri); return; }
@@ -600,22 +622,28 @@ private:
         auto& r = engine.getRegions()[(size_t) ri];
         shedlive::TempoSegment cur = r.tempo.front();
         for (auto& s : r.tempo) if (s.bar <= bar) cur = s;
-        const auto value = String (cur.bpm, cur.bpm == std::floor (cur.bpm) ? 0 : 3) + " " + String (cur.num) + "/" + String (cur.den);
-        SafePointer<RulerBar> safe (this);
-        askText ("Tempo change at bar " + String (bar), "bpm and time signature, e.g. 200 4/4 or 66 6/8", value,
-                 [safe, ri, bar] (String v)
+        auto* w = new AlertWindow ("Tempo at bar " + String (bar), {}, MessageBoxIconType::NoIcon);
+        w->addTextEditor ("bpm", String (cur.bpm, cur.bpm == std::floor (cur.bpm) ? 0 : 3), "BPM");
+        w->addTextEditor ("sig", String (cur.num) + "/" + String (cur.den), "Time signature (4/4, 3/4, 6/8, 7/8...)");
+        w->addButton ("OK", 1, KeyPress (KeyPress::returnKey));
+        w->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+        w->enterModalState (true, ModalCallbackFunction::create ([safe = SafePointer<RulerBar> (this), w, ri, bar] (int res)
         {
-            if (safe == nullptr || ri >= (int) safe->engine.getRegions().size() || v.isEmpty()) return;
-            auto& r = safe->engine.getRegions()[(size_t) ri];
-            auto parsed = songmap::tempoFromText (String (bar) + " " + v).front();
+            const auto bpm = w->getTextEditorContents ("bpm").trim();
+            auto sig = w->getTextEditorContents ("sig").trim();
+            delete w;
+            if (res != 1 || safe == nullptr || ri >= (int) safe->engine.getRegions().size() || bpm.getDoubleValue() <= 0.0) return;
+            if (! sig.containsChar ('/')) sig = "4/4";
+            auto& rr = safe->engine.getRegions()[(size_t) ri];
+            auto parsed = songmap::tempoFromText (String (bar) + " " + bpm + " " + sig).front();
             parsed.bar = bar;
             bool replaced = false;
-            for (auto& s : r.tempo) if (s.bar == bar) { s = parsed; replaced = true; }
-            if (! replaced) r.tempo.push_back (parsed);
-            std::sort (r.tempo.begin(), r.tempo.end(), [] (auto& a, auto& b) { return a.bar < b.bar; });
-            r.tempo.front().bar = 1;
+            for (auto& s : rr.tempo) if (s.bar == bar) { s = parsed; replaced = true; }
+            if (! replaced) rr.tempo.push_back (parsed);
+            std::sort (rr.tempo.begin(), rr.tempo.end(), [] (auto& x, auto& y) { return x.bar < y.bar; });
+            rr.tempo.front().bar = 1;
             safe->changed (true);
-        });
+        }), false);
     }
 
     void popup (const MouseEvent& e, int ri)
@@ -873,6 +901,17 @@ public:
                 }
         }
 
+        // time selection
+        if (view.hasTimeSelection())
+        {
+            const float a = (float) view.beatToX (view.selStart), b = (float) view.beatToX (view.selEnd);
+            g.setColour (shedtheme::text().withAlpha (0.10f));
+            g.fillRect (a, 0.0f, b - a, (float) getHeight());
+            g.setColour (shedtheme::text().withAlpha (0.45f));
+            g.drawVerticalLine ((int) a, 0.0f, (float) getHeight());
+            g.drawVerticalLine ((int) b, 0.0f, (float) getHeight());
+        }
+
         // playhead
         const double px = view.beatToX (engine.secondsToBeats (engine.getPlayPosition() / engine.getSampleRate()));
         g.setColour (Colour (0xffff5050));
@@ -904,7 +943,7 @@ public:
     {
         auto r = clipRect (row, engine.secondsToBeats (c.start), engine.secondsToBeats (c.length));
         if (r.getRight() < 0 || r.getX() > getWidth()) return;
-        drawClipFrame (g, r, t.colour, view.selection.audio == &c, c.file.getFileNameWithoutExtension());
+        drawClipFrame (g, r, t.colour, view.isSelected (&c), c.file.getFileNameWithoutExtension());
 
         if (c.peaks.empty()) return;
         auto wave = r.withTrimmedTop (16.0f).reduced (1.0f, 2.0f);
@@ -930,7 +969,28 @@ public:
     {
         auto r = clipRect (row, c.start, c.length);
         if (r.getRight() < 0 || r.getX() > getWidth()) return;
-        drawClipFrame (g, r, t.colour, view.selection.midi == &c, c.name);
+        drawClipFrame (g, r, t.colour, view.isSelected (&c), c.name);
+
+        // program changes / CCs: ticks along the bottom, labelled when there's room
+        if (! c.ctls.empty())
+        {
+            g.setFont (10.0f);
+            float lastLabelEnd = -1000.0f;
+            for (auto& k : c.ctls)
+            {
+                if (k.start >= c.length) continue;
+                const float x = (float) view.beatToX (c.start + k.start);
+                if (x < r.getX() - 1 || x > r.getRight()) continue;
+                g.setColour (Colours::black.withAlpha (0.75f));
+                g.fillRect (x, r.getBottom() - 14.0f, 2.0f, 13.0f);
+                const auto label = k.type == MidiCtl::ProgramChange ? "PC " + String (k.value) : "CC" + String (k.number) + "=" + String (k.value);
+                if (x > lastLabelEnd + 4.0f)
+                {
+                    g.drawText (label, (int) x + 3, (int) r.getBottom() - 15, 70, 13, Justification::left, true);
+                    lastLabelEnd = x + 3.0f + GlyphArrangement::getStringWidth (g.getCurrentFont(), label);
+                }
+            }
+        }
 
         if (c.notes.empty()) return;
         int lo = 127, hi = 0;
@@ -962,10 +1022,37 @@ public:
         auto h = hitClip (e.getPosition());
         if (h.track >= 0) view.selectTrack (h.track);
         auto& tracks = engine.getTracks();
+        drag = h;
+        mode = None;
 
-        view.selection = {};
         if (h.track >= 0 && h.clip())
-            view.selection = { tracks[h.track], h.audio, h.midi };
+        {
+            ArrangeView::Selection s { tracks[h.track], h.audio, h.midi };
+            if (e.mods.isShiftDown() && ! e.mods.isPopupMenu())
+            {
+                // Shift+click adds / removes clips from the selection
+                const void* clipPtr = h.audio != nullptr ? (const void*) h.audio : (const void*) h.midi;
+                if (view.isSelected (clipPtr))
+                {
+                    auto& ex = view.extraSelection;
+                    ex.erase (std::remove_if (ex.begin(), ex.end(), [clipPtr] (auto& x) { return x.audio == clipPtr || x.midi == clipPtr; }), ex.end());
+                    if (view.selection.audio == clipPtr || view.selection.midi == clipPtr)
+                    {
+                        view.selection = {};
+                        if (! ex.empty()) { view.selection = ex.back(); ex.pop_back(); }
+                    }
+                }
+                else if (view.selection.any()) view.extraSelection.push_back (s);
+                else view.selection = s;
+                view.repaint();
+                return;
+            }
+            if (! view.isSelected (h.audio != nullptr ? (const void*) h.audio : (const void*) h.midi))
+                view.clearClipSelection();
+            view.selection = s;
+        }
+        else if (! e.mods.isPopupMenu())
+            view.clearClipSelection();
 
         if (e.mods.isPopupMenu())
         {
@@ -974,8 +1061,6 @@ public:
             return;
         }
 
-        drag = h;
-        mode = None;
         if (h.clip())
         {
             mode = h.rightEdge ? Resize : Move;
@@ -984,15 +1069,35 @@ public:
         }
         else if (! engine.isRecording())
         {
+            // empty space: move the playhead; drag to make a time selection; Shift+click extends it
             double beat = jmax (0.0, view.xToBeat (e.x));
-            if (! e.mods.isShiftDown()) beat = view.snapBeat (beat);
+            if (view.snapEnabled) beat = view.snapBeat (beat, true);
+            if (e.mods.isShiftDown())
+            {
+                const double from = view.hasTimeSelection() ? view.selStart
+                                                            : engine.secondsToBeats (engine.getPlayPosition() / engine.getSampleRate());
+                view.setTimeSelection (from, beat);
+                view.repaint();
+                return;
+            }
             engine.setPosition ((int64) (engine.beatsToSeconds (beat) * engine.getSampleRate()));
+            mode = TimeSelect;
+            selAnchor = beat;
         }
         view.repaint();
     }
 
     void mouseDrag (const MouseEvent& e) override
     {
+        if (mode == TimeSelect)
+        {
+            if (e.getDistanceFromDragStart() < 4) return;
+            double beat = jmax (0.0, view.xToBeat (e.x));
+            if (view.snapEnabled && ! e.mods.isShiftDown()) beat = view.snapBeat (beat, true);
+            view.setTimeSelection (selAnchor, beat);
+            view.repaint();
+            return;
+        }
         if (mode == None || drag.track < 0) return;
         const double delta = e.getDistanceFromDragStartX() / view.pixelsPerBeat;
         const bool free = e.mods.isShiftDown() || ! view.snapEnabled;
@@ -1035,8 +1140,15 @@ public:
         repaint();
     }
 
-    void mouseUp (const MouseEvent&) override
+    void mouseUp (const MouseEvent& e) override
     {
+        if (mode == TimeSelect)
+        {
+            if (e.getDistanceFromDragStart() < 4) view.clearTimeSelection();   // a plain click drops the selection
+            mode = None;
+            view.repaint();
+            return;
+        }
         if (mode != None) engine.sendChangeMessage();
         mode = None;
     }
@@ -1075,7 +1187,15 @@ public:
             if (t.type == TrackType::Midi) m.addItem (10, "Insert empty MIDI clip (4 bars)");
             else m.addItem (11, "Import audio here...");
         }
-        if (m.getNumItems() == 0) return;
+        m.addSeparator();
+        if (view.hasTimeSelection())
+        {
+            m.addItem (30, "New song from selection  (Shift+R)");
+            m.addItem (31, "Split all tracks at selection  (S)");
+        }
+        m.addItem (32, view.hasTimeSelection() ? "Add marker at selection start  (M)" : "Add marker at playhead  (M)");
+        m.addSeparator();
+        view.addGridMenu (m, 100, 120);
 
         const double beat = view.snapBeat (jmax (0.0, view.xToBeat (x)));
         m.showMenuAsync (PopupMenu::Options(), [safe = SafePointer<LaneCanvas> (this), h, beat] (int r)
@@ -1083,6 +1203,11 @@ public:
             if (safe == nullptr || r == 0) return;
             auto& v = safe->view;
             auto& eng = safe->engine;
+            if (r >= 100 && r < 109) { if (v.onGridChosen) v.onGridChosen (r - 100); return; }
+            if (r == 120) { if (v.onSnapToggled) v.onSnapToggled(); return; }
+            if (r == 30) { v.regionFromSelection(); return; }
+            if (r == 31) { v.splitAtPlayhead(); return; }
+            if (r == 32) { v.addMarker(); return; }
             if (! isPositiveAndBelow (h.track, eng.getTracks().size())) return;
             auto& t = *eng.getTracks()[h.track];
 
@@ -1094,6 +1219,7 @@ public:
                 auto* c = eng.addMidiClip (t, h.midi->start + h.midi->length, h.midi->length);
                 const ScopedLock sl (eng.getLock());
                 c->notes = h.midi->notes;
+                c->ctls = h.midi->ctls;
                 c->name = h.midi->name;
             }
             if (r == 10) eng.addMidiClip (t, std::floor (beat / 4.0) * 4.0, 16.0);
@@ -1117,9 +1243,9 @@ public:
 
     ArrangeView& view;
     Engine& engine;
-    enum Mode { None, Move, Resize } mode = None;
+    enum Mode { None, Move, Resize, TimeSelect } mode = None;
     Hit drag;
-    double origStart = 0.0, origLength = 0.0;
+    double origStart = 0.0, origLength = 0.0, selAnchor = 0.0;
 };
 
 //==============================================================================
@@ -1324,28 +1450,108 @@ void ArrangeView::tick()
     }
 }
 
+bool ArrangeView::isSelected (const void* clip) const
+{
+    if (clip == nullptr) return false;
+    if (selection.audio == clip || selection.midi == clip) return true;
+    for (auto& s : extraSelection)
+        if (s.audio == clip || s.midi == clip) return true;
+    return false;
+}
+
 void ArrangeView::deleteSelectedClip()
 {
-    if (! selection.any() || selection.track == nullptr) return;
-    auto sel = selection;
-    selection = {};
-    if (sel.midi)
+    std::vector<Selection> all;
+    if (selection.any() && selection.track != nullptr) all.push_back (selection);
+    for (auto& s : extraSelection) if (s.any() && s.track != nullptr) all.push_back (s);
+    clearClipSelection();
+    for (auto& sel : all)
     {
-        if (onMidiClipAboutToBeDeleted) onMidiClipAboutToBeDeleted (sel.midi);
-        engine.deleteMidiClip (*sel.track, sel.midi);
+        // the clip may already be gone (e.g. selected twice)
+        if (engine.getTracks().indexOf (sel.track) < 0) continue;
+        if (sel.midi && sel.track->midiClips.contains (sel.midi))
+        {
+            if (onMidiClipAboutToBeDeleted) onMidiClipAboutToBeDeleted (sel.midi);
+            engine.deleteMidiClip (*sel.track, sel.midi);
+        }
+        else if (sel.audio && sel.track->audioClips.contains (sel.audio))
+            engine.deleteAudioClip (*sel.track, sel.audio);
     }
-    else
-        engine.deleteAudioClip (*sel.track, sel.audio);
+    repaint();
+}
+
+void ArrangeView::addGridMenu (PopupMenu& m, int firstId, int snapId) const
+{
+    PopupMenu g;
+    const char* names[] = { "Auto (follows zoom)", "Bar", "1/4", "1/8", "1/16", "1/32", "1/4 triplet", "1/8 triplet", "1/16 triplet" };
+    for (int i = 0; i < 9; ++i)
+        g.addItem (firstId + i, names[i], true, gridIndex == i);
+    m.addSubMenu ("Grid", g);
+    m.addItem (snapId, "Snap to grid", true, snapEnabled);
+}
+
+void ArrangeView::regionFromSelection()
+{
+    if (! hasTimeSelection())
+    {
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "New song from selection",
+            "Select some time first: drag across empty timeline, or click a bar number and Shift+click another.");
+        return;
+    }
+    Region r;
+    r.name = "Song " + String ((int) engine.getRegions().size() + 1);
+    r.startSec = engine.beatsToSeconds (selStart);
+    r.endSec = engine.beatsToSeconds (selEnd);
+    r.tempo[0].bpm = engine.getBpm();
+    auto& rs = engine.getRegions();
+    rs.push_back (r);
+    std::stable_sort (rs.begin(), rs.end(), [] (auto& a, auto& b) { return a.startSec < b.startSec; });
+    engine.sendChangeMessage();
+    RegionsEditor::refresh();
+    repaint();
+}
+
+void ArrangeView::addMarker()
+{
+    // at the start of the time selection if there is one, otherwise at the playhead
+    const double sec = hasTimeSelection() ? engine.beatsToSeconds (selStart) : engine.getPlayPosition() / engine.getSampleRate();
+    for (auto& r : engine.getRegions())
+    {
+        const double end = r.endSec > r.startSec ? r.endSec : engine.getProjectEndSeconds();
+        if (sec < r.startSec - 1.0e-6 || sec >= end) continue;
+        const double bar = jmax (1.0, std::round (r.secToBar (sec - r.startSec)));
+        for (auto& m : r.markers) if (std::abs (m.bar - bar) < 1.0e-6) return;   // already one there
+        r.markers.push_back ({ bar, "Marker " + String ((int) r.markers.size() + 1), false });
+        std::sort (r.markers.begin(), r.markers.end(), [] (auto& a, auto& b) { return a.bar < b.bar; });
+        engine.sendChangeMessage();
+        RegionsEditor::refresh();
+        repaint();
+        return;
+    }
+    AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Add marker",
+        "Markers belong to a song. Make a song here first: select the bars and press Shift+R.");
 }
 
 void ArrangeView::splitAtPlayhead()
 {
+    if (hasTimeSelection())
+    {
+        // split every track at both edges of the time selection
+        for (auto* t : engine.getTracks())
+        {
+            engine.splitClipsAt (*t, engine.beatsToSeconds (selStart));
+            engine.splitClipsAt (*t, engine.beatsToSeconds (selEnd));
+        }
+        clearClipSelection();
+        repaint();
+        return;
+    }
     const double secs = engine.getPlayPosition() / engine.getSampleRate();
     if (selection.track != nullptr)
         engine.splitClipsAt (*selection.track, secs);
     else if (isPositiveAndBelow (selectedTrack, engine.getTracks().size()))
         engine.splitClipsAt (*engine.getTracks()[selectedTrack], secs);
-    selection = {};
+    clearClipSelection();
 }
 
 void ArrangeView::importAudio (const Array<File>& files, int trackIndex, double beat)

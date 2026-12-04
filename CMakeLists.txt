@@ -131,6 +131,7 @@ if(SHED_LIVE_TOOLS AND SHED_BUILD_GUI)
     juce_generate_juce_header(ShedRppTest)
     target_sources(ShedRppTest PRIVATE
         Source/Tools/RppTest.cpp
+        Source/LiveExport.cpp
         Source/Engine.cpp
         Source/SongMap.cpp
         Source/Reaper.cpp

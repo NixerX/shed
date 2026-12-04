@@ -14,12 +14,23 @@ struct MidiNote
     double length = 1.0;  // beats
 };
 
+// Program change or controller event inside a MIDI clip (sent on the track's channel).
+struct MidiCtl
+{
+    enum Type { CC = 0, ProgramChange = 1 };
+    int type = CC;
+    int number = 0;       // CC number (unused for program changes)
+    int value = 0;        // CC value, or the program number
+    double start = 0.0;   // beats, relative to clip start
+};
+
 struct MidiClip
 {
     juce::String name { "MIDI" };
     double start = 0.0;   // beats on timeline
     double length = 16.0; // beats
     std::vector<MidiNote> notes;
+    std::vector<MidiCtl> ctls;   // sorted by start
 };
 
 struct AudioClip

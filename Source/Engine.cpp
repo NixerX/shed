@@ -349,6 +349,13 @@ void Engine::splitClipsAt (Track& t, double seconds)
             else left.push_back (n);
         }
         c->notes = std::move (left);
+        std::vector<MidiCtl> leftCtl;
+        for (auto k : c->ctls)
+        {
+            if (k.start >= rel) { k.start -= rel; right->ctls.push_back (k); }
+            else leftCtl.push_back (k);
+        }
+        c->ctls = std::move (leftCtl);
         c->length = rel;
         t.midiClips.add (right.release());
     }
@@ -777,6 +784,18 @@ void Engine::renderTracks (int n, int64 pos, bool play, const float* const* inpu
                         const double clipEndS = (c->start + c->length) * spb;
                         if (clipEndS < pos || clipStartS >= end + 1) continue;
 
+                        // program changes / CCs go out with the note-ons, before them at the same sample
+                        if (pass == 1)
+                            for (auto& k : c->ctls)
+                            {
+                                if (k.start >= c->length) continue;
+                                const int64 at = (int64) std::llround (clipStartS + k.start * spb);
+                                if (at >= pos && at < end)
+                                    midi.addEvent (k.type == MidiCtl::ProgramChange ? MidiMessage::programChange (1, k.value)
+                                                                                    : MidiMessage::controllerEvent (1, k.number, k.value),
+                                                   (int) (at - pos));
+                            }
+
                         for (auto& nt : c->notes)
                         {
                             if (nt.start >= c->length) continue;
@@ -1065,6 +1084,14 @@ std::unique_ptr<XmlElement> Engine::saveProject() const
                 ne->setAttribute ("s", n.start);
                 ne->setAttribute ("l", n.length);
             }
+            for (auto& k : c->ctls)
+            {
+                auto* ke = ce->createNewChildElement ("C");
+                ke->setAttribute ("t", k.type);
+                ke->setAttribute ("n", k.number);
+                ke->setAttribute ("v", k.value);
+                ke->setAttribute ("s", k.start);
+            }
         }
     }
     for (auto& r : regions)
@@ -1149,6 +1176,8 @@ bool Engine::loadProject (const XmlElement& xml, StringArray& problems)
             for (auto* ne : ce->getChildWithTagNameIterator ("N"))
                 c->notes.push_back ({ ne->getIntAttribute ("n", 60), ne->getIntAttribute ("v", 100),
                                       ne->getDoubleAttribute ("s"), ne->getDoubleAttribute ("l", 1.0) });
+            for (auto* ke : ce->getChildWithTagNameIterator ("C"))
+                c->ctls.push_back ({ ke->getIntAttribute ("t"), ke->getIntAttribute ("n"), ke->getIntAttribute ("v"), ke->getDoubleAttribute ("s") });
         }
     }
 

@@ -199,6 +199,18 @@ and lights, and a setlist you run from a foot controller.
     TEMPO     double-click inside a song to add a tempo / time-signature change on that
               bar; right-click a change to edit or delete it.
   Grid dropdown (next to Snap): auto, bar, 1/4, 1/8, 1/16, 1/32, and triplets.
+  Selecting: drag on empty timeline for a time selection, or click a bar number and
+  Shift+click another to select those whole bars. Shift+click clips to select several.
+  Shift+R makes a song from the selection; M adds a marker (at the selection start, or
+  the playhead). Right-click the timeline for grid, snap, songs and markers.
+
+  Program changes and CCs (Kemper, Tonex, lights...): put them in a MIDI clip on a MIDI
+  track whose Shed Live channel/device is set (right-click the track). Open the clip
+  (double-click) and use the lane at the bottom of the piano roll: pick "Program change"
+  or "CC" + number, click to add, drag to move, double-click to type an exact number,
+  right-click to delete. They export into each song's MIDI file on the track's channel.
+  Events up to 4 bars before a song's bar 1 go out at the start of that song (lead-in
+  switches), but never ones from inside the previous song.
 
   Songs menu > Songs & markers...        everything about each song in one window,
                                          including MIDI program changes / CCs by bar.

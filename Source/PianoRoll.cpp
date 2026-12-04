@@ -1,3 +1,4 @@
+#include "Theme.h"
 #include "PianoRoll.h"
 
 using namespace juce;
@@ -75,7 +76,7 @@ public:
         {
             const int y = (127 - n) * rowH;
             if (y > clipR.getBottom() || y + rowH < clipR.getY()) continue;
-            g.setColour (isBlack (n) ? Colour (0xff26262b) : Colour (0xff2e2e34));
+            g.setColour (isBlack (n) ? shedtheme::pick (0xff26262b, 0xffd9dce2) : shedtheme::pick (0xff2e2e34, 0xffeceef1));
             g.fillRect (clipR.getX(), y, clipR.getWidth(), rowH);
             if (n % 12 == 0)
             {
@@ -95,7 +96,7 @@ public:
             if (x > clipR.getRight()) break;
             const bool bar = std::fmod (b, 4.0) < 1.0e-6;
             const bool beat = std::fmod (b, 1.0) < 1.0e-6;
-            g.setColour (Colours::white.withAlpha (bar ? 0.22f : beat ? 0.1f : 0.04f));
+            g.setColour (shedtheme::text().withAlpha (bar ? 0.22f : beat ? 0.1f : 0.05f));
             g.drawVerticalLine ((int) x, (float) clipR.getY(), (float) clipR.getBottom());
             if (bar)
             {
@@ -122,7 +123,7 @@ public:
             if (n.start >= clip.length) col = col.withAlpha (0.35f);
             g.setColour (col);
             g.fillRoundedRectangle (r, 2.0f);
-            g.setColour ((int) i == selected ? Colours::white : Colours::black.withAlpha (0.6f));
+            g.setColour ((int) i == selected ? shedtheme::text() : Colours::black.withAlpha (0.6f));
             g.drawRoundedRectangle (r, 2.0f, (int) i == selected ? 2.0f : 1.0f);
         }
 
@@ -307,7 +308,7 @@ public:
 
     void paint (Graphics& g) override
     {
-        g.fillAll (Colour (0xff1e1e22));
+        g.fillAll (shedtheme::roll());
         for (int n = 0; n < 128; ++n)
         {
             const int y = (127 - n) * rowH - offsetY;
@@ -342,11 +343,260 @@ public:
 };
 
 //==============================================================================
+// Lane under the piano roll: Velocity, Program change, or one CC number.
+//   Velocity: drag on a note's bar to set its velocity.
+//   Program change / CC: click to add (snapped to the grid, value from the height), drag to move or
+//   change the value, double-click to type an exact number, right-click to delete.
+class ControllerLane : public Component
+{
+public:
+    ControllerLane (Engine& e, MidiClip& c, NoteGrid& g) : engine (e), clip (c), grid (g) {}
+
+    enum Kind { Velocity = 0, Program = 1, Controller = 2 };
+    Kind kind = Program;
+    int ccNumber = 1;
+    int offsetX = 0;   // horizontal scroll of the note grid
+
+    double xToBeat (int x) const { return (x + offsetX) / grid.ppb; }
+    float beatToX (double b) const { return (float) (b * grid.ppb - offsetX); }
+    int yToValue (int y) const { return jlimit (0, 127, (int) std::round ((1.0 - (y - 4.0) / jmax (1.0, getHeight() - 8.0)) * 127.0)); }
+    float valueToY (int v) const { return 4.0f + (1.0f - v / 127.0f) * (float) (getHeight() - 8); }
+
+    bool matches (const MidiCtl& k) const
+    {
+        return kind == Program ? k.type == MidiCtl::ProgramChange : (k.type == MidiCtl::CC && k.number == ccNumber);
+    }
+
+    int hitEvent (int x) const
+    {
+        for (int i = (int) clip.ctls.size(); --i >= 0;)
+            if (matches (clip.ctls[(size_t) i]) && std::abs (beatToX (clip.ctls[(size_t) i].start) - x) <= 5) return i;
+        return -1;
+    }
+
+    int hitNote (int x) const
+    {
+        for (int i = (int) clip.notes.size(); --i >= 0;)
+            if (std::abs (beatToX (clip.notes[(size_t) i].start) - x) <= 4) return i;
+        return -1;
+    }
+
+    void paint (Graphics& g) override
+    {
+        g.fillAll (shedtheme::roll());
+        g.setColour (shedtheme::text().withAlpha (0.08f));
+        for (double b = std::floor (xToBeat (0)); beatToX (b) < getWidth(); b += 1.0)
+            g.drawVerticalLine ((int) beatToX (b), 0.0f, (float) getHeight());
+        g.drawHorizontalLine ((int) valueToY (64), 0.0f, (float) getWidth());
+        g.setColour (shedtheme::text().withAlpha (0.25f));
+        g.drawVerticalLine ((int) beatToX (clip.length), 0.0f, (float) getHeight());
+
+        g.setFont (10.5f);
+        if (kind == Velocity)
+        {
+            for (int i = 0; i < (int) clip.notes.size(); ++i)
+            {
+                auto& n = clip.notes[(size_t) i];
+                const float x = beatToX (n.start), y = valueToY (n.velocity);
+                g.setColour (i == grid.selected ? shedtheme::accent() : Colour (0xff3a7bd5).interpolatedWith (Colour (0xffff5a36), n.velocity / 127.0f));
+                g.fillRect (x, y, 3.0f, (float) getHeight() - 4.0f - y);
+                g.fillEllipse (x - 2.0f, y - 2.5f, 7.0f, 5.0f);
+            }
+            return;
+        }
+
+        // events of this lane, drawn as steps (the value holds until the next one)
+        float prevX = -1.0f, prevY = 0.0f;
+        for (int i = 0; i < (int) clip.ctls.size(); ++i)
+        {
+            auto& k = clip.ctls[(size_t) i];
+            if (! matches (k)) continue;
+            const float x = beatToX (k.start), y = valueToY (k.value);
+            if (prevX >= 0.0f && kind == Controller)
+            {
+                g.setColour (shedtheme::accent().withAlpha (0.5f));
+                g.drawLine (prevX, prevY, x, prevY, 1.5f);
+                g.drawLine (x, prevY, x, y, 1.0f);
+            }
+            g.setColour (i == selectedEvent ? shedtheme::text() : shedtheme::accent());
+            g.fillRect (x - 1.0f, y, 3.0f, (float) getHeight() - 4.0f - y);
+            g.fillEllipse (x - 4.0f, y - 4.0f, 8.0f, 8.0f);
+            g.setColour (shedtheme::text());
+            g.drawText ((kind == Program ? "PC " : "") + String (k.value), (int) x + 6, (int) jlimit (0.0f, (float) getHeight() - 14.0f, y - 7.0f),
+                        60, 14, Justification::left);
+            prevX = x; prevY = y;
+        }
+        if (prevX >= 0.0f && kind == Controller)
+        {
+            g.setColour (shedtheme::accent().withAlpha (0.5f));
+            g.drawLine (prevX, prevY, beatToX (clip.length), prevY, 1.5f);
+        }
+    }
+
+    void mouseDown (const MouseEvent& e) override
+    {
+        dragEvent = dragNote = -1;
+        if (kind == Velocity)
+        {
+            dragNote = hitNote (e.x);
+            if (dragNote >= 0) { grid.selected = dragNote; setVelocity (e.y); }
+            return;
+        }
+        const int hit = hitEvent (e.x);
+        if (e.mods.isPopupMenu())
+        {
+            if (hit >= 0) deleteEvent (hit);
+            return;
+        }
+        const ScopedLock sl (engine.getLock());
+        if (hit >= 0) dragEvent = hit;
+        else
+        {
+            MidiCtl k;
+            k.type = kind == Program ? MidiCtl::ProgramChange : MidiCtl::CC;
+            k.number = ccNumber;
+            k.value = kind == Program ? lastProgram : yToValue (e.y);
+            k.start = jlimit (0.0, clip.length, snap (xToBeat (e.x), e.mods.isShiftDown()));
+            clip.ctls.push_back (k);
+            sortCtls();
+            dragEvent = indexOf (k);
+        }
+        selectedEvent = dragEvent;
+        dragStartValue = dragEvent >= 0 ? clip.ctls[(size_t) dragEvent].value : 0;
+        changed();
+    }
+
+    void mouseDrag (const MouseEvent& e) override
+    {
+        if (kind == Velocity) { if (dragNote >= 0) setVelocity (e.y); return; }
+        if (dragEvent < 0 || dragEvent >= (int) clip.ctls.size()) return;
+        const ScopedLock sl (engine.getLock());
+        auto& k = clip.ctls[(size_t) dragEvent];
+        k.start = jlimit (0.0, clip.length, snap (xToBeat (e.x), e.mods.isShiftDown()));
+        if (kind == Program)   // programs change by dragging up/down, one step per 4 px
+            k.value = jlimit (0, 127, dragStartValue - e.getDistanceFromDragStartY() / 4);
+        else
+            k.value = yToValue (e.y);
+        if (kind == Program) lastProgram = k.value;
+        auto copy = k;
+        sortCtls();
+        dragEvent = selectedEvent = indexOf (copy);
+        changed();
+    }
+
+    void mouseUp (const MouseEvent&) override { dragEvent = dragNote = -1; engine.sendChangeMessage(); }
+
+    void mouseDoubleClick (const MouseEvent& e) override
+    {
+        if (kind == Velocity) return;
+        const int hit = hitEvent (e.x);
+        if (hit < 0) return;
+        auto* w = new AlertWindow (kind == Program ? "Program change" : "CC " + String (ccNumber), {}, MessageBoxIconType::NoIcon);
+        w->addTextEditor ("v", String (clip.ctls[(size_t) hit].value), kind == Program ? "Program number (0-127, as your device shows it)" : "Value (0-127)");
+        w->addButton ("OK", 1, KeyPress (KeyPress::returnKey));
+        w->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+        w->enterModalState (true, ModalCallbackFunction::create ([safe = SafePointer<ControllerLane> (this), w, hit] (int r)
+        {
+            if (r == 1 && safe != nullptr && hit < (int) safe->clip.ctls.size())
+            {
+                const ScopedLock sl (safe->engine.getLock());
+                safe->clip.ctls[(size_t) hit].value = jlimit (0, 127, w->getTextEditorContents ("v").getIntValue());
+                if (safe->kind == Program) safe->lastProgram = safe->clip.ctls[(size_t) hit].value;
+                safe->changed();
+                safe->engine.sendChangeMessage();
+            }
+            delete w;
+        }), false);
+    }
+
+    bool keyPressed (const KeyPress& k) override
+    {
+        if ((k.isKeyCode (KeyPress::deleteKey) || k.isKeyCode (KeyPress::backspaceKey)) && selectedEvent >= 0)
+        {
+            deleteEvent (selectedEvent);
+            return true;
+        }
+        return false;
+    }
+
+    std::function<void()> onChanged;
+
+private:
+    double snap (double b, bool free) const { return free ? b : grid.snapNear (b); }
+    void sortCtls() { std::stable_sort (clip.ctls.begin(), clip.ctls.end(), [] (auto& a, auto& b) { return a.start < b.start; }); }
+    int indexOf (const MidiCtl& k) const
+    {
+        for (int i = 0; i < (int) clip.ctls.size(); ++i)
+        {
+            auto& c = clip.ctls[(size_t) i];
+            if (c.type == k.type && c.number == k.number && c.value == k.value && std::abs (c.start - k.start) < 1.0e-9) return i;
+        }
+        return -1;
+    }
+    void setVelocity (int y)
+    {
+        if (dragNote < 0 || dragNote >= (int) clip.notes.size()) return;
+        const ScopedLock sl (engine.getLock());
+        clip.notes[(size_t) dragNote].velocity = jlimit (1, 127, yToValue (y));
+        changed();
+    }
+    void deleteEvent (int i)
+    {
+        {
+            const ScopedLock sl (engine.getLock());
+            if (i < (int) clip.ctls.size()) clip.ctls.erase (clip.ctls.begin() + i);
+        }
+        selectedEvent = -1;
+        changed();
+        engine.sendChangeMessage();
+    }
+    void changed()
+    {
+        repaint();
+        grid.repaint();
+        if (onChanged) onChanged();
+    }
+
+    Engine& engine;
+    MidiClip& clip;
+    NoteGrid& grid;
+    int dragEvent = -1, dragNote = -1, selectedEvent = -1, dragStartValue = 0, lastProgram = 0;
+};
+
+//==============================================================================
 class PianoRollEditor : public Component, private Timer
 {
 public:
-    PianoRollEditor (Engine& e, MidiClip& c) : engine (e), clip (c), grid (e, c), keys (grid)
+    PianoRollEditor (Engine& e, MidiClip& c) : engine (e), clip (c), grid (e, c), keys (grid), lane (e, c, grid)
     {
+        laneKind.addItemList ({ "Velocity", "Program change", "CC" }, 1);
+        laneKind.setSelectedId (c.ctls.empty() || c.ctls.front().type == MidiCtl::ProgramChange ? 2 : 3, dontSendNotification);
+        if (! c.ctls.empty() && c.ctls.front().type == MidiCtl::CC) lane.ccNumber = c.ctls.front().number;
+        ccNum.setSliderStyle (Slider::IncDecButtons);
+        ccNum.setTextBoxStyle (Slider::TextBoxLeft, false, 40, 22);
+        ccNum.setRange (0, 127, 1);
+        ccNum.setValue (lane.ccNumber, dontSendNotification);
+        auto applyLane = [this]
+        {
+            lane.kind = (ControllerLane::Kind) (laneKind.getSelectedId() - 1);
+            lane.ccNumber = (int) ccNum.getValue();
+            ccNum.setVisible (lane.kind == ControllerLane::Controller);
+            resized();
+            laneHelp.setText (lane.kind == ControllerLane::Velocity ? "Drag a note's bar up/down to set its velocity."
+                              : "Click: add  |  Drag: move" + String (lane.kind == ControllerLane::Program ? " / up-down changes program" : " / value")
+                                + "  |  Double-click: type a number  |  Right-click: delete", dontSendNotification);
+            lane.repaint();
+        };
+        laneKind.onChange = applyLane;
+        ccNum.onValueChange = applyLane;
+        laneHelp.setFont (FontOptions (11.0f));
+        laneHelp.setColour (Label::textColourId, shedtheme::dim());
+        addAndMakeVisible (laneKind);
+        addChildComponent (ccNum);
+        addAndMakeVisible (laneHelp);
+        addAndMakeVisible (lane);
+        applyLane();
+
         gridBox.addItemList ({ "Grid 1/4", "Grid 1/8", "Grid 1/16", "Grid 1/32", "Grid 1/8T", "Grid 1/16T" }, 1);
         gridBox.setSelectedId (3, dontSendNotification);
         gridBox.onChange = [this]
@@ -367,6 +617,7 @@ public:
                 n.start = grid.snapNear (n.start);
                 n.length = jmax (grid.grid, grid.snapNear (n.length));
             }
+            for (auto& k : clip.ctls) k.start = grid.snapNear (k.start);
             grid.changed();
         };
         addAndMakeVisible (quantize);
@@ -397,19 +648,19 @@ public:
         addAndMakeVisible (zoomOut);
         addAndMakeVisible (zoomIn);
 
-        info.setColour (Label::textColourId, Colours::lightgrey);
+        info.setColour (Label::textColourId, shedtheme::text());
         addAndMakeVisible (info);
 
         help.setText ("Click: add  |  Drag: move/resize  |  Right/double-click: delete  |  Alt-drag: velocity  |  Arrows: nudge",
                       dontSendNotification);
         help.setFont (FontOptions (11.0f));
-        help.setColour (Label::textColourId, Colours::grey);
+        help.setColour (Label::textColourId, shedtheme::dim());
         addAndMakeVisible (help);
 
-        grid.onSelectionChanged = [this] { updateInfo(); };
+        grid.onSelectionChanged = [this] { updateInfo(); lane.repaint(); };
         viewport.setViewedComponent (&grid, false);
         viewport.setScrollBarsShown (true, true);
-        viewport.onScroll = [this] { keys.offsetY = viewport.getViewPositionY(); keys.repaint(); };
+        viewport.onScroll = [this] { keys.offsetY = viewport.getViewPositionY(); keys.repaint(); lane.offsetX = viewport.getViewPositionX(); lane.repaint(); };
         addAndMakeVisible (viewport);
         addAndMakeVisible (keys);
 
@@ -421,7 +672,7 @@ public:
             for (auto& n : clip.notes) sum += n.note;
             centre = sum / (int) clip.notes.size();
         }
-        setSize (1000, 560);
+        setSize (1000, 720);
         viewport.setViewPosition (0, jmax (0, (127 - centre) * rowH - 220));
         updateInfo();
         startTimerHz (30);
@@ -443,7 +694,7 @@ public:
                           dontSendNotification);
         }
         else
-            info.setText (String ((int) clip.notes.size()) + " notes", dontSendNotification);
+            info.setText (String ((int) clip.notes.size()) + " notes, " + String ((int) clip.ctls.size()) + " PC/CC", dontSendNotification);
     }
 
     void timerCallback() override
@@ -467,16 +718,28 @@ public:
         bar.removeFromLeft (10);
         info.setBounds (bar.removeFromLeft (120));
         help.setBounds (bar);
+        auto laneArea = r.removeFromBottom (150);
+        auto laneBar = laneArea.removeFromTop (26).reduced (6, 2);
+        laneKind.setBounds (laneBar.removeFromLeft (140));
+        laneBar.removeFromLeft (6);
+        if (ccNum.isVisible()) { ccNum.setBounds (laneBar.removeFromLeft (100)); laneBar.removeFromLeft (6); }
+        laneHelp.setBounds (laneBar);
+        laneArea.removeFromLeft (keysW);
+        lane.setBounds (laneArea.withTrimmedRight (viewport.getScrollBarThickness()));
         keys.setBounds (r.removeFromLeft (keysW).withTrimmedBottom (viewport.getScrollBarThickness()));
         viewport.setBounds (r);
     }
 
-    void paint (Graphics& g) override { g.fillAll (Colour (0xff202024)); }
+    void paint (Graphics& g) override { g.fillAll (shedtheme::rollWindow()); }
 
     Engine& engine;
     MidiClip& clip;
     NoteGrid grid;
     KeyboardStrip keys;
+    ControllerLane lane;
+    ComboBox laneKind;
+    Slider ccNum;
+    Label laneHelp;
     SyncViewport viewport;
     ComboBox gridBox;
     TextButton quantize, zoomIn, zoomOut;
@@ -486,7 +749,7 @@ public:
 
 //==============================================================================
 PianoRollWindow::PianoRollWindow (Engine& e, MidiClip& c, std::function<void (PianoRollWindow*)> onClose)
-    : DocumentWindow ("Piano Roll - " + c.name, Colour (0xff202024), DocumentWindow::closeButton),
+    : DocumentWindow ("Piano Roll - " + c.name, shedtheme::rollWindow(), DocumentWindow::closeButton),
       clip (&c), closeCallback (std::move (onClose))
 {
     setUsingNativeTitleBar (true);

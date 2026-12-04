@@ -1,4 +1,4 @@
-name: Build Shed
+name: Build Shed + Shed Live
 
 on:
   push:
@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             name: macOS
           - os: windows-latest
             name: Windows
@@ -23,6 +23,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Version
+        shell: bash
+        run: echo "SHED_VER=$(tr -d '[:space:]' < VERSION)" >> $GITHUB_ENV
 
       - name: Fetch JUCE
         run: git clone --depth 1 --branch 8.0.4 https://github.com/juce-framework/JUCE.git JUCE
@@ -39,9 +43,25 @@ jobs:
         if: runner.os == 'macOS'
         run: cmake -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
 
+      # ASIO SDK (used under Steinberg's GPLv3 option) is fetched at build time and never committed.
+      # Set the repo variable SHED_ASIO=off to build without it.
+      - name: Fetch ASIO SDK (Windows)
+        if: runner.os == 'Windows' && vars.SHED_ASIO != 'off'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://www.steinberg.net/asiosdk -OutFile asiosdk.zip
+          Expand-Archive asiosdk.zip -DestinationPath asio-extract
+          $hdr = Get-ChildItem asio-extract -Recurse -Filter iasiodrv.h | Select-Object -First 1
+          $sdk = $hdr.Directory.Parent.FullName -replace '\\','/'
+          "ASIO_SDK_DIR=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: Configure (Windows, static runtime)
         if: runner.os == 'Windows'
-        run: cmake -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+        shell: pwsh
+        run: |
+          $asio = @()
+          if ($env:ASIO_SDK_DIR) { $asio = @("-DSHED_ASIO=ON", "-DASIO_SDK_DIR=$env:ASIO_SDK_DIR") }
+          cmake -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded @asio
 
       - name: Configure (Linux)
         if: runner.os == 'Linux'
@@ -50,40 +70,107 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
+      - name: Shed Live engine smoke test
+        if: runner.os == 'Linux'
+        run: |
+          TOOL=build/ShedLiveRender_artefacts/Release/ShedLiveRender
+          $TOOL demo demo-show
+          $TOOL render "demo-show/Demo Set.json" smoke.wav --seconds 50 --continue-at 30 | tee smoke.log
+          grep -q "VAMP | #1 Song A" smoke.log
+          grep -q "PLAYING | #3 Song B" smoke.log
+          grep -q "PLAYING | #4 Song A" smoke.log
+          grep -q "bed: Drone" smoke.log
+          grep -q "Program change 6 Channel 1" smoke.log
+          ! grep -q PROBLEM smoke.log
+          grep -q "Channel 2  -> Lights" smoke.log
+          $TOOL analyse "demo-show/songs/Song A/01_Beats.wav" | tee analyse.log
+          grep -q "bpm=120.00 bar1=0.0000" analyse.log
+          $TOOL render "demo-show/songs/Song A" jump.wav --seconds 14 --jump-at 5:2 --clock 1 | tee jump.log
+          grep -q "5.0027  PLAYING | #1 Song A | Outro" jump.log
+          grep -q "MIDI clock ticks sent: 696" jump.log
+
+      - name: Shed Reaper import/export test
+        if: runner.os == 'Linux'
+        run: |
+          build/ShedRppTest_artefacts/Release/ShedRppTest rpptest | tee rpp.log
+          grep -q "RPP TESTS PASSED" rpp.log
+
+      # One download per platform with both apps and the manual inside.
+      - name: Manual (PDF)
+        continue-on-error: true
+        shell: bash
+        run: |
+          python -m pip install reportlab
+          mkdir -p stage
+          python docs/make_manual_pdf.py docs/ShedLiveManual.md stage/Manual.pdf "$(cat VERSION)"
+
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
-          APP=build/Shed_artefacts/Release/Shed.app
-          codesign --force --deep -s - "$APP"
-          ditto -c -k --keepParent "$APP" Shed-macOS.zip
+          mkdir -p dist stage
+          for APP in Shed ShedLive; do
+            codesign --force --deep -s - "build/${APP}_artefacts/Release/${APP}.app"
+            ditto "build/${APP}_artefacts/Release/${APP}.app" "stage/${APP}.app"
+          done
+          ditto -c -k stage "dist/ShedSuite-${SHED_VER}-macOS.zip"
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path build/Shed_artefacts/Release/Shed.exe, README.md -DestinationPath Shed-Windows.zip
+        run: |
+          New-Item -ItemType Directory -Force dist, stage | Out-Null
+          Copy-Item build/Shed_artefacts/Release/Shed.exe stage/Shed.exe
+          Copy-Item build/ShedLive_artefacts/Release/ShedLive.exe stage/ShedLive.exe
+          Compress-Archive -Path stage/* -DestinationPath "dist/ShedSuite-$env:SHED_VER-Windows.zip"
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
-        run: tar -czf Shed-Linux-x86_64.tar.gz -C build/Shed_artefacts/Release Shed
+        run: |
+          mkdir -p dist stage
+          cp build/Shed_artefacts/Release/Shed stage/Shed
+          cp build/ShedLive_artefacts/Release/ShedLive stage/ShedLive
+          tar -czf "dist/ShedSuite-${SHED_VER}-Linux.tar.gz" -C stage .
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Shed-${{ matrix.name }}
-          path: |
-            Shed-*.zip
-            Shed-*.tar.gz
+          name: ShedSuite-${{ env.SHED_VER }}-${{ matrix.name }}
+          path: dist/ShedSuite*
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: Manual-${{ env.SHED_VER }}
+          path: stage/Manual.pdf
+          if-no-files-found: ignore
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Tags publish a release, and so does every push to main (as v<VERSION>, updated in place).
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: VERSION
+      - name: Version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then echo "TAG=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV;
+          else echo "TAG=v$(cat VERSION)" >> $GITHUB_ENV; fi
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
+          name: Shed + Shed Live ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
           files: dist/*
+          body: |
+            One download per computer, with Shed (the DAW), Shed Live (the backing-track player) and the manual (`Manual.pdf`) inside:
+            **Windows**: `ShedSuite-<version>-Windows.zip`. Unzip it; Shed Live has ASIO built in.
+            **Mac**: `ShedSuite-<version>-macOS.zip`. Unzip, then right-click > Open each app the first time.
+            **Linux** (x86_64): `ShedSuite-<version>-Linux.tar.gz`. Unpack with `tar xzf`; the two files are already executable.
+            `Manual.pdf` is also here on its own.

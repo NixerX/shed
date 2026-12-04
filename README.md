@@ -3,6 +3,9 @@
 Audio + MIDI tracks, VST3/LV2/AU hosting, a piano roll, recording, and WAV/MP3 mix + stem export.
 ~2,500 lines of C++. No undo, no automation, no mercy.
 
+**Also in here: [Shed Live](Live/README.md)**, a backing-track player for gigs (stems, click, MIDI, setlists,
+drummer foot control). It builds from the same CMake project as the `ShedLive` target.
+
 ## Build
 
 Needs CMake ≥ 3.22, a C++17 compiler, and JUCE 8 dropped into this folder:
@@ -78,3 +81,9 @@ grab them from the run's **Artifacts**. Push a tag like `v0.1.0` and it also att
   `xattr -dr com.apple.quarantine Shed.app`. For MP3 export: `brew install lame`.
 - **Windows**: static runtime, no installer — just run `Shed.exe`. SmartScreen will complain ("More info → Run anyway").
   For MP3 export put `lame.exe` next to it.
+
+## License
+
+Shed and Shed Live are licensed under the **GNU GPL v3** (see `LICENSE`). Windows builds can include
+ASIO support via Steinberg's ASIO SDK, which is used under its GPLv3 license option; the SDK is
+downloaded at build time and is not part of this repository.

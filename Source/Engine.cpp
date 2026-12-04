@@ -177,6 +177,7 @@ void Engine::clearProject()
     bpm = 120.0;
     masterGainDb = 0.0f;
     colourIndex = 0;
+    regions.clear();
     sendChangeMessage();
 }
 
@@ -348,6 +349,13 @@ void Engine::splitClipsAt (Track& t, double seconds)
             else left.push_back (n);
         }
         c->notes = std::move (left);
+        std::vector<MidiCtl> leftCtl;
+        for (auto k : c->ctls)
+        {
+            if (k.start >= rel) { k.start -= rel; right->ctls.push_back (k); }
+            else leftCtl.push_back (k);
+        }
+        c->ctls = std::move (leftCtl);
         c->length = rel;
         t.midiClips.add (right.release());
     }
@@ -776,6 +784,18 @@ void Engine::renderTracks (int n, int64 pos, bool play, const float* const* inpu
                         const double clipEndS = (c->start + c->length) * spb;
                         if (clipEndS < pos || clipStartS >= end + 1) continue;
 
+                        // program changes / CCs go out with the note-ons, before them at the same sample
+                        if (pass == 1)
+                            for (auto& k : c->ctls)
+                            {
+                                if (k.start >= c->length) continue;
+                                const int64 at = (int64) std::llround (clipStartS + k.start * spb);
+                                if (at >= pos && at < end)
+                                    midi.addEvent (k.type == MidiCtl::ProgramChange ? MidiMessage::programChange (1, k.value)
+                                                                                    : MidiMessage::controllerEvent (1, k.number, k.value),
+                                                   (int) (at - pos));
+                            }
+
                         for (auto& nt : c->notes)
                         {
                             if (nt.start >= c->length) continue;
@@ -904,7 +924,8 @@ void Engine::renderTracks (int n, int64 pos, bool play, const float* const* inpu
 
 //==============================================================================
 bool Engine::render (const std::vector<RenderTarget>& targets, int onlyTrack, int mp3QualityIndex,
-                     const File& lameExe, std::function<bool (double)> progress, String& error)
+                     const File& lameExe, std::function<bool (double)> progress, String& error,
+                     double startSeconds, double endSeconds)
 {
     std::vector<std::unique_ptr<AudioFormatWriter>> writers;
 
@@ -961,8 +982,10 @@ bool Engine::render (const std::vector<RenderTarget>& targets, int onlyTrack, in
             t->needNotesOff = true;
         }
 
-        const int64 total = (int64) ((getProjectEndSeconds() + 2.0) * sampleRate);
-        int64 pos = 0;
+        const int64 total = endSeconds > 0.0 ? (int64) (endSeconds * sampleRate)
+                                             : (int64) ((getProjectEndSeconds() + 2.0) * sampleRate);
+        const int64 first = jmax ((int64) 0, (int64) (startSeconds * sampleRate));
+        int64 pos = first;
         while (pos < total)
         {
             const int n = (int) jmin ((int64) blockSize, total - pos);
@@ -971,7 +994,7 @@ bool Engine::render (const std::vector<RenderTarget>& targets, int onlyTrack, in
                 w->writeFromAudioSampleBuffer (master, 0, n);
             pos += n;
 
-            if (progress && ! progress ((double) pos / (double) total))
+            if (progress && ! progress ((double) (pos - first) / (double) jmax ((int64) 1, total - first)))
             {
                 cancelled = true;
                 break;
@@ -1023,6 +1046,9 @@ std::unique_ptr<XmlElement> Engine::saveProject() const
         te->setAttribute ("solo", t->solo);
         te->setAttribute ("monitor", t->monitor);
         te->setAttribute ("input", t->inputChannel);
+        te->setAttribute ("liveOut", t->liveOut);
+        te->setAttribute ("midiCh", t->midiChannel);
+        te->setAttribute ("liveMidiDev", t->liveMidiDevice);
 
         for (auto& slot : t->plugins)
         {
@@ -1058,8 +1084,18 @@ std::unique_ptr<XmlElement> Engine::saveProject() const
                 ne->setAttribute ("s", n.start);
                 ne->setAttribute ("l", n.length);
             }
+            for (auto& k : c->ctls)
+            {
+                auto* ke = ce->createNewChildElement ("C");
+                ke->setAttribute ("t", k.type);
+                ke->setAttribute ("n", k.number);
+                ke->setAttribute ("v", k.value);
+                ke->setAttribute ("s", k.start);
+            }
         }
     }
+    for (auto& r : regions)
+        xml->addChildElement (songmap::regionToXml (r).release());
     return xml;
 }
 
@@ -1089,6 +1125,9 @@ bool Engine::loadProject (const XmlElement& xml, StringArray& problems)
             t->solo = te->getBoolAttribute ("solo");
             t->monitor = te->getBoolAttribute ("monitor");
             t->inputChannel = te->getIntAttribute ("input", -1);
+            t->liveOut = te->getStringAttribute ("liveOut");
+            t->midiChannel = juce::jlimit (1, 16, te->getIntAttribute ("midiCh", 1));
+            t->liveMidiDevice = te->getStringAttribute ("liveMidiDev");
         }
 
         for (auto* pe : te->getChildWithTagNameIterator ("Plugin"))
@@ -1137,8 +1176,13 @@ bool Engine::loadProject (const XmlElement& xml, StringArray& problems)
             for (auto* ne : ce->getChildWithTagNameIterator ("N"))
                 c->notes.push_back ({ ne->getIntAttribute ("n", 60), ne->getIntAttribute ("v", 100),
                                       ne->getDoubleAttribute ("s"), ne->getDoubleAttribute ("l", 1.0) });
+            for (auto* ke : ce->getChildWithTagNameIterator ("C"))
+                c->ctls.push_back ({ ke->getIntAttribute ("t"), ke->getIntAttribute ("n"), ke->getIntAttribute ("v"), ke->getDoubleAttribute ("s") });
         }
     }
+
+    for (auto* re : xml.getChildWithTagNameIterator ("Region"))
+        regions.push_back (songmap::regionFromXml (*re));
 
     sendChangeMessage();
     return true;

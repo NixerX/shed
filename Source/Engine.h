@@ -1,6 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include <bitset>
+#include "SongMap.h"
 
 //==============================================================================
 // Data model
@@ -13,12 +14,23 @@ struct MidiNote
     double length = 1.0;  // beats
 };
 
+// Program change or controller event inside a MIDI clip (sent on the track's channel).
+struct MidiCtl
+{
+    enum Type { CC = 0, ProgramChange = 1 };
+    int type = CC;
+    int number = 0;       // CC number (unused for program changes)
+    int value = 0;        // CC value, or the program number
+    double start = 0.0;   // beats, relative to clip start
+};
+
 struct MidiClip
 {
     juce::String name { "MIDI" };
     double start = 0.0;   // beats on timeline
     double length = 16.0; // beats
     std::vector<MidiNote> notes;
+    std::vector<MidiCtl> ctls;   // sorted by start
 };
 
 struct AudioClip
@@ -57,6 +69,9 @@ struct Track
     float pan = 0.0f;          // -1..1
     bool mute = false, solo = false, armed = false, monitor = false;
     int inputChannel = -1;     // -1 = stereo 1/2, otherwise mono channel index
+    juce::String liveOut;      // Shed Live output for this track's stem, e.g. "1-2" or "17" (empty = automatic)
+    int midiChannel = 1;       // channel used when this MIDI track is exported to Shed Live
+    juce::String liveMidiDevice; // Shed Live MIDI output for that channel (empty = Shed Live's default)
 
     juce::OwnedArray<AudioClip> audioClips;
     juce::OwnedArray<MidiClip> midiClips;
@@ -90,6 +105,9 @@ public:
     juce::KnownPluginList& getKnownPlugins() { return knownPlugins; }
     juce::AudioFormatManager& getAudioFormats() { return audioFormats; }
     juce::CriticalSection& getLock() { return lock; }
+
+    // ---- regions (one per song, for Shed Live) ----
+    std::vector<Region>& getRegions() { return regions; }
 
     // ---- tracks ----
     juce::OwnedArray<Track>& getTracks() { return tracks; }
@@ -145,7 +163,8 @@ public:
     };
     // Renders the whole project. onlyTrack = -1 for full mix, otherwise a single track (stem).
     bool render (const std::vector<RenderTarget>& targets, int onlyTrack, int mp3QualityIndex,
-                 const juce::File& lameExe, std::function<bool (double)> progress, juce::String& error);
+                 const juce::File& lameExe, std::function<bool (double)> progress, juce::String& error,
+                 double startSeconds = 0.0, double endSeconds = -1.0); // range: used by Export Song
 
     // ---- persistence ----
     std::unique_ptr<juce::XmlElement> saveProject() const;
@@ -180,6 +199,7 @@ private:
 
     juce::CriticalSection lock;
     juce::OwnedArray<Track> tracks;
+    std::vector<Region> regions;
 
     double sampleRate = 44100.0;
     int blockSize = 512;

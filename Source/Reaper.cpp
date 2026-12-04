@@ -37,10 +37,18 @@ struct RItem { double pos = 0, len = 0, soffs = 0; String file; bool mute = fals
 struct RTrack { String name; double vol = 1.0, pan = 0.0; bool mute = false; std::vector<RItem> items; };
 struct RMark { int idx = 0; double pos = 0; String name; bool region = false; };
 
-File findMedia (const File& projectDir, const String& path)
+File findMedia (const File& projectDir, const String& rawPath)
 {
-    File f (path);
-    if (File::isAbsolutePath (path) && f.existsAsFile()) return f;
+    // Reaper on Windows writes "Media\file.wav"; on Mac/Linux the backslash is just a character, so normalise.
+    const auto path = File::getSeparatorChar() == '/' ? rawPath.replaceCharacter ('\\', '/') : rawPath.replaceCharacter ('/', '\\');
+    if (path.length() > 1 && path[1] == ':' && File::getSeparatorChar() == '/')
+    {
+        // a Windows drive path (C:\...) on Mac/Linux: try the file name next to the project
+        auto byName = projectDir.findChildFiles (File::findFiles, true, path.fromLastOccurrenceOf ("/", false, false));
+        if (! byName.isEmpty()) return byName.getFirst();
+    }
+    File f (File::isAbsolutePath (path) ? path : projectDir.getChildFile (path).getFullPathName());
+    if (f.existsAsFile()) return f;
     auto rel = projectDir.getChildFile (path);
     if (rel.existsAsFile()) return rel;
     auto flat = projectDir.getChildFile (File (path).getFileName());
@@ -69,6 +77,8 @@ bool importProject (Engine& engine, const File& rpp, String& report)
     StringArray stack;
     RItem* item = nullptr;
     bool hasTempoEnv = false, skippedMidi = false;
+    double envStartBpm = 0.0;
+    int envPoints = 0;
 
     for (auto raw : lines)
     {
@@ -101,7 +111,13 @@ bool importProject (Engine& engine, const File& rpp, String& report)
         const bool inTrack = ! tracks.empty() && stack.contains ("TRACK");
         const bool inItem = item != nullptr && stack.contains ("ITEM");
 
-        if (stack.size() == 1 && key == "TEMPO" && tok.size() >= 2)
+        if (! stack.isEmpty() && stack[stack.size() - 1] == "TEMPOENVEX" && key == "PT" && tok.size() >= 3)
+        {
+            // tempo envelope points: "PT <seconds> <bpm> ..."; the one at the start wins over the TEMPO line
+            if (tok[1].getDoubleValue() <= 0.001) envStartBpm = tok[2].getDoubleValue();
+            ++envPoints;
+        }
+        else if (stack.size() == 1 && key == "TEMPO" && tok.size() >= 2)
         {
             bpm = tok[1].getDoubleValue();
             if (tok.size() >= 4) { sigNum = tok[2].getIntValue(); sigDen = tok[3].getIntValue(); }
@@ -132,6 +148,8 @@ bool importProject (Engine& engine, const File& rpp, String& report)
         }
     }
 
+    if (envStartBpm > 0.0) bpm = envStartBpm;
+    hasTempoEnv = envPoints > 1;
     engine.setBpm (bpm);
     const auto dir = rpp.getParentDirectory();
     int clips = 0, missing = 0;

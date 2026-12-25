@@ -29,6 +29,9 @@ public:
     void splitAtPlayhead();
     void zoomBy (double factor, int anchorX = -1);
     void importAudio (const juce::Array<juce::File>& files, int trackIndex, double beat);
+    void importMidi (const juce::Array<juce::File>& files, int trackIndex, double beat);
+    // Asks for a file name and writes the clips (their timeline positions relative to originBeat) as a .mid file.
+    void exportMidi (std::vector<const MidiClip*> clips, double originBeat, const juce::String& name);
 
     int getSelectedTrack() const { return selectedTrack; }
     void selectTrack (int i);

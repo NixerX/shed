@@ -12,17 +12,56 @@ struct MidiNote
     int velocity = 100;
     double start = 0.0;   // beats, relative to clip start
     double length = 1.0;  // beats
+    bool sel = false;     // piano-roll selection (editor state only; not saved, ignored by playback)
 };
 
-// Program change or controller event inside a MIDI clip (sent on the track's channel).
+// exact equality, written so -Wfloat-equal stays quiet (undo compares snapshots bit-for-bit on purpose)
+inline bool sameValue (double a, double b) { return ! (a < b) && ! (b < a); }
+
+inline bool sameNote (const MidiNote& a, const MidiNote& b)
+{
+    return a.note == b.note && a.velocity == b.velocity && sameValue (a.start, b.start) && sameValue (a.length, b.length);
+}
+
+// Program change, controller, pitch bend or channel pressure event inside a MIDI clip
+// (sent on the track's channel).
 struct MidiCtl
 {
-    enum Type { CC = 0, ProgramChange = 1 };
+    enum Type { CC = 0, ProgramChange = 1, PitchBend = 2, ChannelPressure = 3 };
     int type = CC;
-    int number = 0;       // CC number (unused for program changes)
-    int value = 0;        // CC value, or the program number
+    int number = 0;       // CC number (unused for the other types)
+    int value = 0;        // CC value / program number / channel pressure 0-127; pitch bend 0-16383 (8192 = centre)
     double start = 0.0;   // beats, relative to clip start
+
+    static int maxValue (int type) { return type == PitchBend ? 16383 : 127; }
+
+    juce::MidiMessage toMessage (int channel) const
+    {
+        switch (type)
+        {
+            case ProgramChange:   return juce::MidiMessage::programChange (channel, juce::jlimit (0, 127, value));
+            case PitchBend:       return juce::MidiMessage::pitchWheel (channel, juce::jlimit (0, 16383, value));
+            case ChannelPressure: return juce::MidiMessage::channelPressureChange (channel, juce::jlimit (0, 127, value));
+            default:              return juce::MidiMessage::controllerEvent (channel, number, juce::jlimit (0, 127, value));
+        }
+    }
+
+    // Builds a MidiCtl from an incoming message; returns false for messages that aren't one of these types.
+    static bool fromMessage (const juce::MidiMessage& m, MidiCtl& out)
+    {
+        if (m.isController())          out = { CC, m.getControllerNumber(), m.getControllerValue(), 0.0 };
+        else if (m.isProgramChange())  out = { ProgramChange, 0, m.getProgramChangeNumber(), 0.0 };
+        else if (m.isPitchWheel())     out = { PitchBend, 0, m.getPitchWheelValue(), 0.0 };
+        else if (m.isChannelPressure()) out = { ChannelPressure, 0, m.getChannelPressureValue(), 0.0 };
+        else return false;
+        return true;
+    }
 };
+
+inline bool sameCtl (const MidiCtl& a, const MidiCtl& b)
+{
+    return a.type == b.type && a.number == b.number && a.value == b.value && sameValue (a.start, b.start);
+}
 
 struct MidiClip
 {
@@ -124,6 +163,31 @@ public:
     void deleteMidiClip (Track& t, MidiClip* c);
     void splitClipsAt (Track& t, double seconds);
 
+    // ---- undo / redo (clip and note edits) ----
+    // Wrap any edit to clips or notes in beginEdit()/endEdit() (or a ScopedEdit). The clips of every track are
+    // snapshotted at the outermost beginEdit(); endEdit() stores the tracks that changed as one undo step.
+    void beginEdit();
+    void endEdit (const juce::String& name);
+    struct ScopedEdit
+    {
+        ScopedEdit (Engine& e, juce::String n) : engine (e), name (std::move (n)) { engine.beginEdit(); }
+        ~ScopedEdit() { engine.endEdit (name); }
+        Engine& engine;
+        juce::String name;
+        JUCE_DECLARE_NON_COPYABLE (ScopedEdit)
+    };
+    bool undo();
+    bool redo();
+    bool canUndo() const { return undoManager.canUndo(); }
+    bool canRedo() const { return undoManager.canRedo(); }
+    juce::String getUndoName() const { return undoManager.getUndoDescription(); }
+    juce::String getRedoName() const { return undoManager.getRedoDescription(); }
+    void clearUndoHistory();
+    int getEditGeneration() const { return editGeneration.load(); }   // bumps on undo/redo so editors refresh
+
+    // MIDI recording: true = takes recorded over an existing clip are merged into it; false = always a new clip
+    std::atomic<bool> midiOverdub { true };
+
     // ---- plugins ----
     juce::AudioPluginInstance* addPlugin (Track& t, const juce::PluginDescription& desc, juce::String& error);
     std::unique_ptr<juce::AudioPluginInstance> takePlugin (Track& t, int slot); // caller destroys (after closing UI)
@@ -190,6 +254,24 @@ private:
     void loadClipData (AudioClip& c, juce::String& error);
     void finishRecording();
     void flagAllNotesOff();
+    void chaseMidi (Track&, juce::int64 pos, double spb);
+
+    struct TrackClips
+    {
+        Track* track = nullptr;
+        std::vector<AudioClip> audio;
+        std::vector<MidiClip> midi;
+    };
+    static TrackClips captureClips (Track&);
+    static bool sameClips (const TrackClips&, const TrackClips&);
+    void restoreClips (const TrackClips&);
+    friend struct ClipsAction;
+
+    juce::UndoManager undoManager { 0, 200 };
+    int editDepth = 0;
+    std::vector<TrackClips> editBefore;
+    std::atomic<int> editGeneration { 0 };
+    std::atomic<bool> chasePending { false };
 
     juce::AudioDeviceManager deviceManager;
     juce::AudioPluginFormatManager formatManager;

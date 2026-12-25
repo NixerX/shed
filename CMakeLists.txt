@@ -41,6 +41,7 @@ target_sources(Shed PRIVATE
     Source/Engine.cpp
     Source/ArrangeView.cpp
     Source/PianoRoll.cpp
+    Source/MidiIO.cpp
     Source/MainComponent.cpp
     Source/SongMap.cpp
     Source/LiveExport.cpp

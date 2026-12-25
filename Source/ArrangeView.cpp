@@ -1,5 +1,6 @@
 #include "Theme.h"
 #include "ArrangeView.h"
+#include "MidiIO.h"
 #include "RegionsEditor.h"
 
 using namespace juce;
@@ -158,6 +159,7 @@ public:
             PopupMenu m;
             m.addItem (1, "Rename");
             m.addItem (3, t.type == TrackType::Audio ? "Shed Live output..." : "Shed Live MIDI channel and device...");
+            if (t.type == TrackType::Midi) m.addItem (4, "Export track as MIDI file...", ! t.midiClips.isEmpty());
             m.addSeparator();
             m.addItem (2, "Delete track");
             m.showMenuAsync (PopupMenu::Options(), [safe = SafePointer<TrackHeader> (this)] (int r)
@@ -166,6 +168,11 @@ public:
                 if (r == 1) safe->name.showEditor();
                 if (r == 2 && safe->view.onDeleteTrack) safe->view.onDeleteTrack (safe->engine.indexOf (&safe->t));
                 if (r == 3) safe->askLiveSetting();
+                if (r == 4)
+                {
+                    std::vector<const MidiClip*> clips (safe->t.midiClips.begin(), safe->t.midiClips.end());
+                    safe->view.exportMidi (clips, 0.0, safe->t.name);
+                }
             });
         }
     }
@@ -1064,6 +1071,7 @@ public:
         if (h.clip())
         {
             mode = h.rightEdge ? Resize : Move;
+            engine.beginEdit();
             if (h.audio) { origStart = engine.secondsToBeats (h.audio->start); origLength = engine.secondsToBeats (h.audio->length); }
             else         { origStart = h.midi->start; origLength = h.midi->length; }
         }
@@ -1149,6 +1157,7 @@ public:
             view.repaint();
             return;
         }
+        if (mode == Move || mode == Resize) engine.endEdit (mode == Move ? "Move clip" : "Resize clip");
         if (mode != None) engine.sendChangeMessage();
         mode = None;
     }
@@ -1165,6 +1174,7 @@ public:
         else if (! h.clip() && t.type == TrackType::Midi)
         {
             const double bar = std::floor (jmax (0.0, view.xToBeat (e.x)) / 4.0) * 4.0;
+            Engine::ScopedEdit undo (engine, "Add MIDI clip");
             auto* c = engine.addMidiClip (t, bar, 16.0);
             view.selection = { &t, nullptr, c };
             if (view.onOpenPianoRoll) view.onOpenPianoRoll (c);
@@ -1180,6 +1190,7 @@ public:
             m.addItem (2, "Split at playhead  (S)");
             m.addItem (3, "Delete clip  (Del)");
             if (h.midi) m.addItem (4, "Duplicate");
+            if (h.midi) m.addItem (5, "Export clip as MIDI file...");
         }
         else if (h.track >= 0)
         {
@@ -1214,15 +1225,18 @@ public:
             if (r == 1 && v.onOpenPianoRoll) v.onOpenPianoRoll (h.midi);
             if (r == 2) v.splitAtPlayhead();
             if (r == 3) v.deleteSelectedClip();
+            if (r == 5 && h.midi && t.midiClips.contains (h.midi))
+                v.exportMidi ({ h.midi }, h.midi->start, h.midi->name);
             if (r == 4 && h.midi)
             {
+                Engine::ScopedEdit undo (eng, "Duplicate clip");
                 auto* c = eng.addMidiClip (t, h.midi->start + h.midi->length, h.midi->length);
                 const ScopedLock sl (eng.getLock());
                 c->notes = h.midi->notes;
                 c->ctls = h.midi->ctls;
                 c->name = h.midi->name;
             }
-            if (r == 10) eng.addMidiClip (t, std::floor (beat / 4.0) * 4.0, 16.0);
+            if (r == 10) { Engine::ScopedEdit undo (eng, "Add MIDI clip"); eng.addMidiClip (t, std::floor (beat / 4.0) * 4.0, 16.0); }
             if (r == 11)
             {
                 auto chooser = std::make_shared<FileChooser> ("Import audio", File(), eng.getAudioFormats().getWildcardForAllFormats());
@@ -1461,6 +1475,7 @@ bool ArrangeView::isSelected (const void* clip) const
 
 void ArrangeView::deleteSelectedClip()
 {
+    Engine::ScopedEdit undo (engine, "Delete clip");
     std::vector<Selection> all;
     if (selection.any() && selection.track != nullptr) all.push_back (selection);
     for (auto& s : extraSelection) if (s.any() && s.track != nullptr) all.push_back (s);
@@ -1534,6 +1549,7 @@ void ArrangeView::addMarker()
 
 void ArrangeView::splitAtPlayhead()
 {
+    Engine::ScopedEdit undo (engine, "Split");
     if (hasTimeSelection())
     {
         // split every track at both edges of the time selection
@@ -1558,6 +1574,7 @@ void ArrangeView::importAudio (const Array<File>& files, int trackIndex, double 
 {
     StringArray errors;
     bool first = true;
+    Engine::ScopedEdit undo (engine, "Import audio");
     for (auto& f : files)
     {
         Track* t = nullptr;
@@ -1581,7 +1598,7 @@ void ArrangeView::importAudio (const Array<File>& files, int trackIndex, double 
 bool ArrangeView::isInterestedInFileDrag (const StringArray& files)
 {
     for (auto& f : files)
-        if (File (f).hasFileExtension ("rpp")) return true;
+        if (File (f).hasFileExtension ("rpp;mid;midi")) return true;
     for (auto& f : files)
         if (engine.getAudioFormats().findFormatForFileExtension (File (f).getFileExtension()) != nullptr)
             return true;
@@ -1596,15 +1613,80 @@ void ArrangeView::filesDropped (const StringArray& files, int x, int y)
             if (onReaperDropped) onReaperDropped (File (f));
             return;
         }
-    Array<File> audio;
+    Array<File> audio, midiFiles;
     for (auto& f : files)
-        if (engine.getAudioFormats().findFormatForFileExtension (File (f).getFileExtension()) != nullptr)
+    {
+        if (File (f).hasFileExtension ("mid;midi")) midiFiles.add (File (f));
+        else if (engine.getAudioFormats().findFormatForFileExtension (File (f).getFileExtension()) != nullptr)
             audio.add (File (f));
+    }
 
     auto* lc = static_cast<LaneCanvas*> (canvas.get());
     const auto p = canvas->getLocalPoint (this, Point<int> (x, y));
     const int track = lc->trackAtY (p.y);
     double beat = jmax (0.0, xToBeat (p.x));
     beat = snapBeat (beat);
-    importAudio (audio, track, beat);
+    if (! midiFiles.isEmpty()) importMidi (midiFiles, track, beat);
+    if (! audio.isEmpty()) importAudio (audio, track, beat);
+}
+
+void ArrangeView::importMidi (const Array<File>& files, int trackIndex, double beat)
+{
+    StringArray errors;
+    bool projectEmpty = true;
+    for (auto* t : engine.getTracks())
+        if (! t->audioClips.isEmpty() || ! t->midiClips.isEmpty()) projectEmpty = false;
+
+    Engine::ScopedEdit undo (engine, "Import MIDI");
+    bool first = true;
+    for (auto& f : files)
+    {
+        std::vector<midiio::ImportedTrack> parts;
+        double bpm = engine.getBpm();
+        String err;
+        if (! midiio::readFile (f, parts, bpm, err)) { errors.add (err); continue; }
+        if (projectEmpty) { engine.setBpm (bpm); projectEmpty = false; }   // an empty project takes the file's tempo
+
+        for (auto& part : parts)
+        {
+            // the first part goes onto the MIDI track it was dropped on; the rest get new tracks
+            Track* t = nullptr;
+            if (first && isPositiveAndBelow (trackIndex, engine.getTracks().size())
+                && engine.getTracks()[trackIndex]->type == TrackType::Midi)
+                t = engine.getTracks()[trackIndex];
+            if (t == nullptr) t = engine.addTrack (TrackType::Midi, part.name);
+            first = false;
+
+            auto* c = engine.addMidiClip (*t, beat, part.clip.length);
+            const ScopedLock sl (engine.getLock());
+            c->name = part.clip.name;
+            c->notes = std::move (part.clip.notes);
+            c->ctls = std::move (part.clip.ctls);
+        }
+    }
+    engine.sendChangeMessage();
+    if (! errors.isEmpty())
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Import MIDI", errors.joinIntoString ("\n"));
+}
+
+void ArrangeView::exportMidi (std::vector<const MidiClip*> clips, double originBeat, const String& name)
+{
+    if (clips.empty()) return;
+    auto chooser = std::make_shared<FileChooser> ("Export MIDI file",
+        File::getSpecialLocation (File::userMusicDirectory).getChildFile (File::createLegalFileName (name) + ".mid"), "*.mid");
+    // copy the clips now: the originals may change or go away while the dialog is open
+    auto copies = std::make_shared<std::vector<MidiClip>>();
+    for (auto* c : clips) if (c != nullptr) copies->push_back (*c);
+    const double bpm = engine.getBpm();
+    chooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::warnAboutOverwriting,
+                          [chooser, copies, originBeat, name, bpm] (const FileChooser& fc)
+    {
+        auto f = fc.getResult();
+        if (f == File()) return;
+        std::vector<const MidiClip*> ptrs;
+        for (auto& c : *copies) ptrs.push_back (&c);
+        String err;
+        if (! midiio::writeFile (f.withFileExtension (".mid"), ptrs, originBeat, bpm, name, err))
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Export MIDI", err);
+    });
 }

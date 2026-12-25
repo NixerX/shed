@@ -57,9 +57,7 @@ bool writeSongMidi (Engine& engine, const Region& r, double endSec, const File& 
                 const double s = engine.beatsToSeconds (c->start + k.start) - r.startSec;
                 // anything just before bar 1 (a lead-in switch) still goes out, at the very start
                 if (s < -leadIn || s >= endSec - r.startSec) continue;
-                seq.addEvent (k.type == MidiCtl::ProgramChange ? MidiMessage::programChange (t->midiChannel, k.value)
-                                                               : MidiMessage::controllerEvent (t->midiChannel, k.number, k.value),
-                              jmax (0.0, s) * ticksPerSec);
+                seq.addEvent (k.toMessage (t->midiChannel), jmax (0.0, s) * ticksPerSec);
                 ++count;
             }
     }
@@ -239,10 +237,9 @@ static void importMidi (Engine& engine, const SongDef& def, Region&, double star
             {
                 const auto& m = e->message;
                 const double sec = m.getTimeStamp() - def.startOffsetSec;
-                if (m.isProgramChange())
-                    chans[m.getChannel()].ctls.push_back ({ sec, { MidiCtl::ProgramChange, 0, m.getProgramChangeNumber(), 0.0 } });
-                else if (m.isController())
-                    chans[m.getChannel()].ctls.push_back ({ sec, { MidiCtl::CC, m.getControllerNumber(), m.getControllerValue(), 0.0 } });
+                MidiCtl k;
+                if (MidiCtl::fromMessage (m, k))
+                    chans[m.getChannel()].ctls.push_back ({ sec, k });
                 else if (m.isNoteOn())
                     open[{ m.getChannel(), m.getNoteNumber() }] = { sec, (int) m.getVelocity() };
                 else if (m.isNoteOff())

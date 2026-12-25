@@ -36,6 +36,8 @@ private:
     void openProject();
     void saveProject (bool saveAs, std::function<void()> then = {});
     void importAudio();
+    void importMidiFile();
+    void doUndo (bool redo);
     void showExportDialog();
     void showAudioSettings();
     void showPluginManager();

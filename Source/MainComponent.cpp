@@ -14,7 +14,8 @@ enum MenuIds
     idAudioSettings = 40, idPluginManager, idLamePath,
     idShortcuts = 50,
     idRegions = 60, idNewSong, idLiveExport, idLiveImport, idReaperImport, idReaperExport,
-    idThemeSystem = 70, idThemeDark, idThemeLight, idAbout = 80
+    idThemeSystem = 70, idThemeDark, idThemeLight, idAbout = 80,
+    idUndo = 90, idRedo, idImportMidi, idOverdub
 };
 
 //==============================================================================
@@ -113,6 +114,7 @@ static void noFocus (Component& c)
 MainComponent::MainComponent (ApplicationProperties& props) : appProps (props), arrange (engine)
 {
     engine.initialise (appProps.getUserSettings());
+    engine.midiOverdub = appProps.getUserSettings()->getBoolValue ("midiOverdub", true);
     engine.getDeviceManager().addChangeListener (this);
     engine.getKnownPlugins().addChangeListener (this);
     engine.addChangeListener (this);
@@ -359,6 +361,8 @@ bool MainComponent::keyPressed (const KeyPress& k)
         if (code == 'M' || ch == 'm') { engine.addTrack (TrackType::Midi); return true; }
         if (code == 'E' || ch == 'e') { showExportDialog(); return true; }
         if (code == 'I' || ch == 'i') { importAudio(); return true; }
+        if (code == 'Z' || ch == 'z') { doUndo (mods.isShiftDown()); return true; }
+        if (code == 'Y' || ch == 'y') { doUndo (true); return true; }
         return false;
     }
 
@@ -393,12 +397,16 @@ PopupMenu MainComponent::getMenuForIndex (int index, const String&)
         m.addItem (idSaveAs, "Save as...\tCtrl+Shift+S");
         m.addSeparator();
         m.addItem (idImport, "Import audio file...\tCtrl+I");
+        m.addItem (idImportMidi, "Import MIDI file...");
         m.addItem (idExport, "Export mix / stems...\tCtrl+E");
         m.addSeparator();
         m.addItem (idQuit, "Quit");
     }
     else if (index == 1)
     {
+        m.addItem (idUndo, "Undo " + engine.getUndoName() + "\tCtrl+Z", engine.canUndo());
+        m.addItem (idRedo, "Redo " + engine.getRedoName() + "\tCtrl+Shift+Z", engine.canRedo());
+        m.addSeparator();
         m.addItem (idSplit, "Split at playhead\tS");
         m.addItem (idDeleteClip, "Delete selected clip\tDel");
         m.addItem (idSnap, "Snap to grid", true, arrange.snapEnabled);
@@ -433,6 +441,8 @@ PopupMenu MainComponent::getMenuForIndex (int index, const String&)
         look.addItem (idThemeLight, "Light", true, th == 2);
         m.addSubMenu ("Appearance", look);
         m.addSeparator();
+        m.addItem (idOverdub, "MIDI recording: overdub into existing clips", true, engine.midiOverdub.load());
+        m.addSeparator();
         m.addItem (idAudioSettings, "Audio / MIDI settings...");
         m.addItem (idPluginManager, "Plugin manager (scan VST3/LV2/AU)...");
         m.addItem (idLamePath, "Set LAME encoder path (for MP3)...");
@@ -454,6 +464,14 @@ void MainComponent::menuItemSelected (int id, int)
         case idSave:          saveProject (false); break;
         case idSaveAs:        saveProject (true); break;
         case idImport:        importAudio(); break;
+        case idImportMidi:    importMidiFile(); break;
+        case idUndo:          doUndo (false); break;
+        case idRedo:          doUndo (true); break;
+        case idOverdub:
+            engine.midiOverdub = ! engine.midiOverdub.load();
+            appProps.getUserSettings()->setValue ("midiOverdub", engine.midiOverdub.load());
+            appProps.saveIfNeeded();
+            break;
         case idExport:        showExportDialog(); break;
         case idQuit:          requestQuit(); break;
         case idSplit:         arrange.splitAtPlayhead(); break;
@@ -787,6 +805,29 @@ void MainComponent::showPluginManager()
     o.launchAsync();
 }
 
+void MainComponent::doUndo (bool redo)
+{
+    arrange.clearClipSelection();
+    if (! (redo ? engine.redo() : engine.undo())) return;
+    // close piano rolls whose clips the undo removed, before anything paints them
+    for (int i = pianoRolls.size(); --i >= 0;)
+        if (engine.findTrackForMidiClip (pianoRolls[i]->getClip()) == nullptr)
+            pianoRolls.remove (i);
+    arrange.repaint();
+}
+
+void MainComponent::importMidiFile()
+{
+    chooser = std::make_unique<FileChooser> ("Import MIDI file", File(), "*.mid;*.midi");
+    chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::canSelectMultipleItems,
+                          [this] (const FileChooser& fc)
+                          {
+                              if (fc.getResults().isEmpty()) return;
+                              const double beat = engine.secondsToBeats (engine.getPlayPosition() / engine.getSampleRate());
+                              arrange.importMidi (fc.getResults(), arrange.getSelectedTrack(), std::floor (beat / 4.0) * 4.0);
+                          });
+}
+
 void MainComponent::showShortcuts()
 {
     AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Shortcuts",
@@ -809,7 +850,18 @@ void MainComponent::showShortcuts()
         "Drag a clip's right edge - trim / extend\n"
         "Right-click the timeline - grid, snap, songs, markers\n\n"
         "Ctrl+T / Ctrl+M - add audio / MIDI track\n"
-        "Ctrl+S save, Ctrl+O open, Ctrl+E export, Ctrl+I import");
+        "Ctrl+S save, Ctrl+O open, Ctrl+E export, Ctrl+I import\n"
+        "Ctrl+Z undo, Ctrl+Shift+Z (or Ctrl+Y) redo\n"
+        "Drop .mid files on the lanes to import them\n\n"
+        "Piano roll:\n"
+        "Click empty space - add a note (drag to set its length)\n"
+        "Ctrl+drag or right-drag - box select (add Shift to add to the selection)\n"
+        "Ctrl+click - add / remove a note from the selection\n"
+        "Drag notes - move the selection; drag a right edge - resize; Alt+drag - velocity\n"
+        "Up/Down - transpose (Shift = octave); Left/Right - nudge by the grid (Shift = bar)\n"
+        "Ctrl+A select all, Ctrl+C/X/V copy/cut/paste, Ctrl+D duplicate, Q quantize\n"
+        "Right-click empty space or the Edit button - quantize settings, transpose, velocity,\n"
+        "humanize, legato, export clip as .mid");
 }
 
 //==============================================================================
@@ -825,7 +877,8 @@ void MainComponent::openPianoRoll (MidiClip* c)
         {
             if (safe != nullptr) safe->pianoRolls.removeObject (w);
         });
-    }));
+    },
+    [safe = SafePointer<MainComponent> (this)] (bool redo) { if (safe != nullptr) safe->doUndo (redo); }));
 }
 
 void MainComponent::closePianoRollFor (MidiClip* c)

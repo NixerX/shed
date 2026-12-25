@@ -1,40 +1,20 @@
 #include "MainComponent.h"
+#include "Theme.h"
+#include "FlatLook.h"
 
 using namespace juce;
 
-class ShedLookAndFeel : public LookAndFeel_V4
+class ShedLookAndFeel : public FlatLook
 {
 public:
-    ShedLookAndFeel() : LookAndFeel_V4 (makeScheme())
-    {
-        setColour (TextButton::buttonColourId, Colour (0xff3b3b42));
-        setColour (ComboBox::backgroundColourId, Colour (0xff3b3b42));
-        setColour (Slider::thumbColourId, Colour (0xffd0d0d8));
-        setColour (Slider::trackColourId, Colour (0xff5b9bd5));
-        setColour (Slider::rotarySliderFillColourId, Colour (0xff5b9bd5));
-        setColour (Slider::rotarySliderOutlineColourId, Colour (0xff5a5a64));
-        setColour (Slider::backgroundColourId, Colour (0xff4a4a52));
-        setColour (PopupMenu::backgroundColourId, Colour (0xff2c2c31));
-    }
-
-    static ColourScheme makeScheme()
-    {
-        auto s = LookAndFeel_V4::getDarkColourScheme();
-        s.setUIColour (ColourScheme::windowBackground, Colour (0xff2a2a2f));
-        s.setUIColour (ColourScheme::widgetBackground, Colour (0xff3b3b42));
-        s.setUIColour (ColourScheme::menuBackground, Colour (0xff2c2c31));
-        s.setUIColour (ColourScheme::outline, Colour (0xff4a4a52));
-        s.setUIColour (ColourScheme::defaultFill, Colour (0xff5b9bd5));
-        s.setUIColour (ColourScheme::highlightedFill, Colour (0xff5b9bd5));
-        return s;
-    }
+    ShedLookAndFeel() { shedtheme::style (*this, true); }
 };
 
 class ShedApplication : public JUCEApplication
 {
 public:
     const String getApplicationName() override { return "Shed"; }
-    const String getApplicationVersion() override { return "0.1.0"; }
+    const String getApplicationVersion() override { return JUCE_APPLICATION_VERSION_STRING; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     void initialise (const String& commandLine) override
@@ -48,6 +28,7 @@ public:
         o.osxLibrarySubFolder = "Application Support";
         props.setStorageParameters (o);
 
+        shedtheme::apply (props.getUserSettings()->getIntValue ("theme", 1));
         window = std::make_unique<MainWindow> (props);
 
         auto arg = commandLine.unquoted().trim();
@@ -72,7 +53,7 @@ public:
     {
     public:
         explicit MainWindow (ApplicationProperties& props)
-            : DocumentWindow ("Shed", Colour (0xff1c1c20), DocumentWindow::allButtons)
+            : DocumentWindow ("Shed", shedtheme::window(), DocumentWindow::allButtons)
         {
             setUsingNativeTitleBar (true);
             content = new MainComponent (props);
@@ -86,7 +67,7 @@ public:
             centreWithSize (getWidth(), getHeight());
             setVisible (true);
             content->grabKeyboardFocus();
-            setName ("Shed - untitled");
+            setName ("Shed " JUCE_APPLICATION_VERSION_STRING " - untitled");
         }
 
         ~MainWindow() override

@@ -1,6 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include <bitset>
+#include "SongMap.h"
 
 //==============================================================================
 // Data model
@@ -11,7 +12,56 @@ struct MidiNote
     int velocity = 100;
     double start = 0.0;   // beats, relative to clip start
     double length = 1.0;  // beats
+    bool sel = false;     // piano-roll selection (editor state only; not saved, ignored by playback)
 };
+
+// exact equality, written so -Wfloat-equal stays quiet (undo compares snapshots bit-for-bit on purpose)
+inline bool sameValue (double a, double b) { return ! (a < b) && ! (b < a); }
+
+inline bool sameNote (const MidiNote& a, const MidiNote& b)
+{
+    return a.note == b.note && a.velocity == b.velocity && sameValue (a.start, b.start) && sameValue (a.length, b.length);
+}
+
+// Program change, controller, pitch bend or channel pressure event inside a MIDI clip
+// (sent on the track's channel).
+struct MidiCtl
+{
+    enum Type { CC = 0, ProgramChange = 1, PitchBend = 2, ChannelPressure = 3 };
+    int type = CC;
+    int number = 0;       // CC number (unused for the other types)
+    int value = 0;        // CC value / program number / channel pressure 0-127; pitch bend 0-16383 (8192 = centre)
+    double start = 0.0;   // beats, relative to clip start
+
+    static int maxValue (int type) { return type == PitchBend ? 16383 : 127; }
+
+    juce::MidiMessage toMessage (int channel) const
+    {
+        switch (type)
+        {
+            case ProgramChange:   return juce::MidiMessage::programChange (channel, juce::jlimit (0, 127, value));
+            case PitchBend:       return juce::MidiMessage::pitchWheel (channel, juce::jlimit (0, 16383, value));
+            case ChannelPressure: return juce::MidiMessage::channelPressureChange (channel, juce::jlimit (0, 127, value));
+            default:              return juce::MidiMessage::controllerEvent (channel, number, juce::jlimit (0, 127, value));
+        }
+    }
+
+    // Builds a MidiCtl from an incoming message; returns false for messages that aren't one of these types.
+    static bool fromMessage (const juce::MidiMessage& m, MidiCtl& out)
+    {
+        if (m.isController())          out = { CC, m.getControllerNumber(), m.getControllerValue(), 0.0 };
+        else if (m.isProgramChange())  out = { ProgramChange, 0, m.getProgramChangeNumber(), 0.0 };
+        else if (m.isPitchWheel())     out = { PitchBend, 0, m.getPitchWheelValue(), 0.0 };
+        else if (m.isChannelPressure()) out = { ChannelPressure, 0, m.getChannelPressureValue(), 0.0 };
+        else return false;
+        return true;
+    }
+};
+
+inline bool sameCtl (const MidiCtl& a, const MidiCtl& b)
+{
+    return a.type == b.type && a.number == b.number && a.value == b.value && sameValue (a.start, b.start);
+}
 
 struct MidiClip
 {
@@ -19,6 +69,7 @@ struct MidiClip
     double start = 0.0;   // beats on timeline
     double length = 16.0; // beats
     std::vector<MidiNote> notes;
+    std::vector<MidiCtl> ctls;   // sorted by start
 };
 
 struct AudioClip
@@ -57,6 +108,9 @@ struct Track
     float pan = 0.0f;          // -1..1
     bool mute = false, solo = false, armed = false, monitor = false;
     int inputChannel = -1;     // -1 = stereo 1/2, otherwise mono channel index
+    juce::String liveOut;      // Shed Live output for this track's stem, e.g. "1-2" or "17" (empty = automatic)
+    int midiChannel = 1;       // channel used when this MIDI track is exported to Shed Live
+    juce::String liveMidiDevice; // Shed Live MIDI output for that channel (empty = Shed Live's default)
 
     juce::OwnedArray<AudioClip> audioClips;
     juce::OwnedArray<MidiClip> midiClips;
@@ -91,6 +145,9 @@ public:
     juce::AudioFormatManager& getAudioFormats() { return audioFormats; }
     juce::CriticalSection& getLock() { return lock; }
 
+    // ---- regions (one per song, for Shed Live) ----
+    std::vector<Region>& getRegions() { return regions; }
+
     // ---- tracks ----
     juce::OwnedArray<Track>& getTracks() { return tracks; }
     Track* addTrack (TrackType type, const juce::String& name = {});
@@ -105,6 +162,31 @@ public:
     void deleteAudioClip (Track& t, AudioClip* c);
     void deleteMidiClip (Track& t, MidiClip* c);
     void splitClipsAt (Track& t, double seconds);
+
+    // ---- undo / redo (clip and note edits) ----
+    // Wrap any edit to clips or notes in beginEdit()/endEdit() (or a ScopedEdit). The clips of every track are
+    // snapshotted at the outermost beginEdit(); endEdit() stores the tracks that changed as one undo step.
+    void beginEdit();
+    void endEdit (const juce::String& name);
+    struct ScopedEdit
+    {
+        ScopedEdit (Engine& e, juce::String n) : engine (e), name (std::move (n)) { engine.beginEdit(); }
+        ~ScopedEdit() { engine.endEdit (name); }
+        Engine& engine;
+        juce::String name;
+        JUCE_DECLARE_NON_COPYABLE (ScopedEdit)
+    };
+    bool undo();
+    bool redo();
+    bool canUndo() const { return undoManager.canUndo(); }
+    bool canRedo() const { return undoManager.canRedo(); }
+    juce::String getUndoName() const { return undoManager.getUndoDescription(); }
+    juce::String getRedoName() const { return undoManager.getRedoDescription(); }
+    void clearUndoHistory();
+    int getEditGeneration() const { return editGeneration.load(); }   // bumps on undo/redo so editors refresh
+
+    // MIDI recording: true = takes recorded over an existing clip are merged into it; false = always a new clip
+    std::atomic<bool> midiOverdub { true };
 
     // ---- plugins ----
     juce::AudioPluginInstance* addPlugin (Track& t, const juce::PluginDescription& desc, juce::String& error);
@@ -145,7 +227,8 @@ public:
     };
     // Renders the whole project. onlyTrack = -1 for full mix, otherwise a single track (stem).
     bool render (const std::vector<RenderTarget>& targets, int onlyTrack, int mp3QualityIndex,
-                 const juce::File& lameExe, std::function<bool (double)> progress, juce::String& error);
+                 const juce::File& lameExe, std::function<bool (double)> progress, juce::String& error,
+                 double startSeconds = 0.0, double endSeconds = -1.0); // range: used by Export Song
 
     // ---- persistence ----
     std::unique_ptr<juce::XmlElement> saveProject() const;
@@ -171,6 +254,24 @@ private:
     void loadClipData (AudioClip& c, juce::String& error);
     void finishRecording();
     void flagAllNotesOff();
+    void chaseMidi (Track&, juce::int64 pos, double spb);
+
+    struct TrackClips
+    {
+        Track* track = nullptr;
+        std::vector<AudioClip> audio;
+        std::vector<MidiClip> midi;
+    };
+    static TrackClips captureClips (Track&);
+    static bool sameClips (const TrackClips&, const TrackClips&);
+    void restoreClips (const TrackClips&);
+    friend struct ClipsAction;
+
+    juce::UndoManager undoManager { 0, 200 };
+    int editDepth = 0;
+    std::vector<TrackClips> editBefore;
+    std::atomic<int> editGeneration { 0 };
+    std::atomic<bool> chasePending { false };
 
     juce::AudioDeviceManager deviceManager;
     juce::AudioPluginFormatManager formatManager;
@@ -180,6 +281,7 @@ private:
 
     juce::CriticalSection lock;
     juce::OwnedArray<Track> tracks;
+    std::vector<Region> regions;
 
     double sampleRate = 44100.0;
     int blockSize = 512;

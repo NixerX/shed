@@ -57,6 +57,8 @@ For MP3, drop `lame.exe` next to `Shed.exe` (or point to it under Options).
      Humanize, Legato, selection tools and *Export clip as MIDI file*.
    - The lane at the bottom edits Velocity, Program change, any CC, Pitch bend or Channel pressure.
    - Clicking notes/keys previews through the instrument. Space plays/stops from the piano roll too.
+   - **View** menu: ghost notes (the track's other clips, faintly), scale highlighting (pick a scale and key), and
+     General MIDI drum names on the keyboard (Superior Drummer / EZdrummer basics follow it).
    - Starting playback in the middle of a note retriggers it, and the latest program / CC / bend value before that
      point is sent first (so a mid-song start still gets the right Kemper patch).
 7. **Undo / redo**: Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y), from the main window or a piano roll, covers every clip and note
@@ -93,7 +95,6 @@ block if the GUI is mid-edit, so it never blocks.
 - The main timeline plays at one tempo; tempo changes live in songs (Songs menu) for Shed Live export.
 - Plugins are scanned in-process; a crashing plugin will take Shed with it (the scanner blacklists it next time).
 - Audio clips are loaded fully into RAM.
-- No ghost notes, scale highlighting or drum-map note names in the piano roll yet.
 
 ## Prebuilt binaries (GitHub Actions)
 

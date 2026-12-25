@@ -7,7 +7,7 @@ using namespace juce;
 namespace
 {
     constexpr int rowH = 14;
-    constexpr int keysW = 58;
+    constexpr int keysW = 58, drumKeysW = 150;
 
     bool isBlack (int note)
     {
@@ -32,11 +32,46 @@ namespace
         double transpose = 12;
         double velScale = 100.0, velOffset = 0.0, velRandom = 0.0;
         double humTiming = 10.0, humVel = 8.0;   // % of grid, velocity +/-
+        bool ghosts = true;       // show the track's other clips faintly
+        bool drumNames = false;   // GM drum names on the keyboard
+        int scale = 0;            // index into scales (0 = off)
+        int scaleRoot = 0;        // 0 = C
     };
     RollSettings settings;
 
     // Note clipboard, shared between piano roll windows. Starts are relative to the earliest copied note.
     std::vector<MidiNote> clipboard;
+
+    struct Scale { const char* name; int mask; };   // bit n = semitone n above the root is in the scale
+    const Scale scales[] = {
+        { "Off", 0xfff },
+        { "Major", 0b101010110101 }, { "Natural minor", 0b010110101101 }, { "Harmonic minor", 0b100110101101 },
+        { "Major pentatonic", 0b001010010101 }, { "Minor pentatonic", 0b010010101001 }, { "Blues", 0b010011101001 },
+        { "Dorian", 0b011010101101 }, { "Phrygian", 0b010110101011 }, { "Lydian", 0b101011010101 },
+        { "Mixolydian", 0b011010110101 }, { "Locrian", 0b010101101011 }
+    };
+    constexpr int numScales = (int) (sizeof (scales) / sizeof (scales[0]));
+    const char* rootNames[] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+
+    bool inScale (int note)
+    {
+        const int i = jlimit (0, numScales - 1, settings.scale);
+        return (scales[i].mask >> ((note - settings.scaleRoot + 120) % 12)) & 1;
+    }
+
+    // General MIDI drum map (Superior Drummer, EZdrummer, Addictive Drums etc. follow it for the basics)
+    String drumName (int n)
+    {
+        static const char* gm[] = {
+            "Kick 2", "Kick", "Side stick", "Snare", "Clap", "Snare 2", "Low floor tom", "Hi-hat closed",
+            "High floor tom", "Hi-hat pedal", "Low tom", "Hi-hat open", "Low-mid tom", "Hi-mid tom", "Crash",
+            "High tom", "Ride", "China", "Ride bell", "Tambourine", "Splash", "Cowbell", "Crash 2", "Vibraslap",
+            "Ride 2", "High bongo", "Low bongo", "Mute high conga", "Open high conga", "Low conga", "High timbale",
+            "Low timbale", "High agogo", "Low agogo", "Cabasa", "Maracas", "Short whistle", "Long whistle",
+            "Short guiro", "Long guiro", "Claves", "High wood block", "Low wood block", "Mute cuica", "Open cuica",
+            "Mute triangle", "Open triangle" };
+        return n >= 35 && n <= 81 ? String (gm[n - 35]) : String();
+    }
 }
 
 class SyncViewport : public Viewport
@@ -290,7 +325,12 @@ public:
         {
             const int y = (127 - n) * rowH;
             if (y > clipR.getBottom() || y + rowH < clipR.getY()) continue;
-            g.setColour (isBlack (n) ? shedtheme::pick (0xff26262b, 0xffd9dce2) : shedtheme::pick (0xff2e2e34, 0xffeceef1));
+            if (settings.scale > 0)
+                g.setColour (! inScale (n) ? shedtheme::pick (0xff1f1f23, 0xffcdd0d6)
+                                           : (n - settings.scaleRoot + 120) % 12 == 0 ? shedtheme::pick (0xff343a44, 0xfff4f1e4)
+                                                                                      : shedtheme::pick (0xff30303a, 0xfff1f2f4));
+            else
+                g.setColour (isBlack (n) ? shedtheme::pick (0xff26262b, 0xffd9dce2) : shedtheme::pick (0xff2e2e34, 0xffeceef1));
             g.fillRect (clipR.getX(), y, clipR.getWidth(), rowH);
             if (n % 12 == 0)
             {
@@ -298,6 +338,28 @@ public:
                 g.drawHorizontalLine (y + rowH - 1, (float) clipR.getX(), (float) clipR.getRight());
             }
         }
+
+        // ghost notes: the track's other clips, where they fall relative to this one
+        if (settings.ghosts)
+            if (auto* tr = engine.findTrackForMidiClip (&clip))
+            {
+                g.setColour (shedtheme::text().withAlpha (0.13f));
+                for (auto* other : tr->midiClips)
+                {
+                    if (other == &clip) continue;
+                    const double off = other->start - clip.start;
+                    for (auto& n : other->notes)
+                    {
+                        if (n.start >= other->length) continue;
+                        MidiNote ghost = n;
+                        ghost.start += off;
+                        ghost.length = jmin (n.length, other->length - n.start);
+                        auto r = noteRect (ghost);
+                        if (r.getRight() < 0 || ! r.toNearestInt().intersects (clipR)) continue;
+                        g.fillRoundedRectangle (r, 2.0f);
+                    }
+                }
+            }
 
         // vertical grid
         const double totalBeats = getWidth() / ppb;
@@ -643,11 +705,17 @@ public:
             const bool black = isBlack (n);
             g.setColour (n == held ? Colour (0xff5aa0ff) : (black ? Colour (0xff222222) : Colour (0xffe8e8e8)));
             g.fillRect (0, y, black ? getWidth() - 18 : getWidth(), rowH - 1);
-            if (n % 12 == 0)
+            g.setFont (10.0f);
+            const auto drum = settings.drumNames ? drumName (n) : String();
+            if (drum.isNotEmpty())
             {
-                g.setColour (Colours::black);
-                g.setFont (10.0f);
-                g.drawText ("C" + String (n / 12 - 1), getWidth() - 30, y, 28, rowH, Justification::centredRight);
+                g.setColour (black ? Colours::white : Colours::black);
+                g.drawText (drum, 4, y, getWidth() - 36, rowH, Justification::centredLeft, true);
+            }
+            if (n % 12 == 0 || drum.isNotEmpty())
+            {
+                g.setColour (black && n != held ? Colours::grey : Colours::black);
+                g.drawText (MidiMessage::getMidiNoteName (n, true, true, 4), getWidth() - 30, y, 28, rowH, Justification::centredRight);
             }
         }
     }
@@ -1004,6 +1072,9 @@ public:
         editMenu.setButtonText ("Edit");
         editMenu.onClick = [this] { showMenu (&editMenu); };
         addAndMakeVisible (editMenu);
+        viewMenu.setButtonText ("View");
+        viewMenu.onClick = [this] { showViewMenu(); };
+        addAndMakeVisible (viewMenu);
 
         lengthLabel.setText ("Clip bars:", dontSendNotification);
         lengthLabel.setJustificationType (Justification::centredRight);
@@ -1151,6 +1222,30 @@ public:
         });
     }
 
+    void showViewMenu()
+    {
+        PopupMenu m, sc, root;
+        m.addItem (1, "Ghost notes (the track's other clips)", true, settings.ghosts);
+        m.addItem (2, "Drum note names (General MIDI)", true, settings.drumNames);
+        for (int i = 0; i < numScales; ++i) sc.addItem (100 + i, scales[i].name, true, settings.scale == i);
+        for (int i = 0; i < 12; ++i) root.addItem (200 + i, rootNames[i], true, settings.scaleRoot == i);
+        m.addSubMenu ("Scale highlight", sc);
+        m.addSubMenu ("Scale key", root, settings.scale > 0);
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&viewMenu), [safe = SafePointer<PianoRollEditor> (this)] (int r)
+        {
+            if (safe == nullptr || r == 0) return;
+            if (r == 1) settings.ghosts = ! settings.ghosts;
+            if (r == 2) settings.drumNames = ! settings.drumNames;
+            if (r >= 100 && r < 100 + numScales) settings.scale = r - 100;
+            if (r >= 200 && r < 212) settings.scaleRoot = r - 200;
+            safe->resized();
+            safe->repaint();
+            safe->grid.repaint();
+            safe->keys.repaint();
+            safe->grid.grabKeyboardFocus();
+        });
+    }
+
     void menuChosen (int r)
     {
         switch (r)
@@ -1251,6 +1346,8 @@ public:
         quantize.setBounds (bar.removeFromLeft (80));
         bar.removeFromLeft (4);
         editMenu.setBounds (bar.removeFromLeft (56));
+        bar.removeFromLeft (4);
+        viewMenu.setBounds (bar.removeFromLeft (56));
         bar.removeFromLeft (6);
         lengthLabel.setBounds (bar.removeFromLeft (70));
         bars.setBounds (bar.removeFromLeft (110));
@@ -1266,9 +1363,10 @@ public:
         laneBar.removeFromLeft (6);
         if (ccNum.isVisible()) { ccNum.setBounds (laneBar.removeFromLeft (100)); laneBar.removeFromLeft (6); }
         laneHelp.setBounds (laneBar);
-        laneArea.removeFromLeft (keysW);
+        const int kw = settings.drumNames ? drumKeysW : keysW;
+        laneArea.removeFromLeft (kw);
         lane.setBounds (laneArea.withTrimmedRight (viewport.getScrollBarThickness()));
-        keys.setBounds (r.removeFromLeft (keysW).withTrimmedBottom (viewport.getScrollBarThickness()));
+        keys.setBounds (r.removeFromLeft (kw).withTrimmedBottom (viewport.getScrollBarThickness()));
         viewport.setBounds (r);
     }
 
@@ -1284,7 +1382,7 @@ public:
     Label laneHelp;
     SyncViewport viewport;
     ComboBox gridBox;
-    TextButton quantize, editMenu, zoomIn, zoomOut;
+    TextButton quantize, editMenu, viewMenu, zoomIn, zoomOut;
     Label lengthLabel, info, help;
     Slider bars;
     std::unique_ptr<FileChooser> chooser;

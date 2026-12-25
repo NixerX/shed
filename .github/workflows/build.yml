@@ -51,6 +51,13 @@ jobs:
         run: |
           Invoke-WebRequest -Uri https://www.steinberg.net/asiosdk -OutFile asiosdk.zip
           Expand-Archive asiosdk.zip -DestinationPath asio-extract
+          # Newer SDKs declare ASIOInt32 as a fixed-width int; JUCE 8.0.4 passes 'long'. On Windows both are
+          # 32-bit, so map the typedef back to long (same ABI) to keep JUCE's ASIO code compiling.
+          Get-ChildItem asio-extract -Recurse -Include *.h | ForEach-Object {
+            $t = Get-Content $_.FullName -Raw
+            $n = $t -replace 'typedef\s+[^;{}]*?\bASIOInt32\s*;', 'typedef long ASIOInt32;'
+            if ($n -ne $t) { Set-Content -Path $_.FullName -Value $n -NoNewline; Write-Host "patched ASIOInt32 in $($_.Name)" }
+          }
           $hdr = Get-ChildItem asio-extract -Recurse -Filter iasiodrv.h | Select-Object -First 1
           $sdk = $hdr.Directory.Parent.FullName -replace '\\','/'
           "ASIO_SDK_DIR=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append

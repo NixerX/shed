@@ -93,6 +93,42 @@ struct PluginSlot
     juce::PluginDescription desc; // as scanned (the instance's own description can point inside the bundle)
 };
 
+// A send from a track, sub-output to a bus
+struct Send
+{
+    int bus = 0;            // index into Engine::getBuses()
+    float levelDb = 0.0f;
+    bool pre = false;       // pre-fader (taken before the channel's volume/pan)
+};
+
+// One extra output of a multi-out instrument (Superior Drummer, Kontakt...), shown in the mixer under its track
+struct SubOut
+{
+    juce::String name;
+    int firstChannel = 2;   // first channel of this output in the instrument's process buffer
+    int numChannels = 2;    // 1 = mono, 2 = stereo
+    float volumeDb = 0.0f, pan = 0.0f;
+    bool mute = false, solo = false;
+    int output = -1;        // -1 = master, otherwise a bus index
+    std::vector<Send> sends;
+    std::vector<PluginSlot> fx;
+
+    std::atomic<float> peakL { 0.0f }, peakR { 0.0f };
+    juce::AudioBuffer<float> buf;
+};
+
+// A mix bus: tracks / sub-outputs feed it through their output or sends; it plays into the master
+struct Bus
+{
+    juce::String name;
+    float volumeDb = 0.0f, pan = 0.0f;
+    bool mute = false;
+    std::vector<PluginSlot> fx;
+
+    std::atomic<float> peakL { 0.0f }, peakR { 0.0f };
+    juce::AudioBuffer<float> buf;
+};
+
 struct RecordedMidiEvent
 {
     juce::int64 pos;
@@ -116,11 +152,18 @@ struct Track
     juce::OwnedArray<MidiClip> midiClips;
     std::vector<PluginSlot> plugins;
 
+    // mixer routing
+    int output = -1;               // -1 = master, otherwise a bus index
+    std::vector<Send> sends;
+    juce::OwnedArray<SubOut> subOuts;   // extra outputs of the instrument (plugins[0]), if multi-out is on
+    bool subOutsOpen = true;            // folder open in the mixer
+
     // --- runtime (engine-owned) ---
     std::atomic<float> peakL { 0.0f }, peakR { 0.0f };
     std::atomic<bool> needNotesOff { false };
     std::bitset<128> activeNotes;
     juce::AudioBuffer<float> scratch;
+    juce::AudioBuffer<float> fxScratch;   // for FX after a multi-out instrument (keeps the extra outputs intact)
     juce::MidiBuffer midi;
     std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> recWriter;
     juce::File recFile;
@@ -192,6 +235,24 @@ public:
     juce::AudioPluginInstance* addPlugin (Track& t, const juce::PluginDescription& desc, juce::String& error);
     std::unique_ptr<juce::AudioPluginInstance> takePlugin (Track& t, int slot); // caller destroys (after closing UI)
 
+    // FX chains on sub-outputs, buses and the master (chain = SubOut::fx, Bus::fx or getMasterFx())
+    juce::AudioPluginInstance* addChainPlugin (std::vector<PluginSlot>& chain, juce::AudioBuffer<float>& buf,
+                                               const juce::PluginDescription& desc, juce::String& error);
+    std::unique_ptr<juce::AudioPluginInstance> takeChainPlugin (std::vector<PluginSlot>& chain, int slot);
+    std::vector<PluginSlot>& getMasterFx() { return masterFx; }
+    juce::AudioBuffer<float>& getMasterBuffer() { return master; }
+
+    // ---- multi-out instruments ----
+    // Turns on every output of the track's instrument (plugins[0]) and makes a SubOut for each extra one.
+    bool enableMultiOut (Track& t, juce::String& error);
+    void disableMultiOut (Track& t);   // caller closes plugin windows of the sub-outs' FX first
+
+    // ---- buses ----
+    juce::OwnedArray<Bus>& getBuses() { return buses; }
+    Bus* addBus (const juce::String& name = {});
+    void removeBus (int index);   // re-points outputs / drops sends that used it; caller closes its FX windows first
+    juce::String outputName (int output) const;   // "Master" or the bus name
+
     // ---- transport ----
     void play();
     void stop();
@@ -224,11 +285,22 @@ public:
     {
         juce::File file;
         bool mp3 = false;
+        bool mono = false;   // write one channel: (L + R) / 2
     };
-    // Renders the whole project. onlyTrack = -1 for full mix, otherwise a single track (stem).
-    bool render (const std::vector<RenderTarget>& targets, int onlyTrack, int mp3QualityIndex,
+    // What a render produces: the full mix, or one channel as a stem (its own output after its FX, fader and pan;
+    // no master FX; a bus stem is everything that reaches that bus, through the bus).
+    struct StemSource
+    {
+        enum Kind { Mix, Track, SubOut, Bus } kind = Mix;
+        int track = -1, sub = -1, bus = -1;
+    };
+    bool render (const std::vector<RenderTarget>& targets, const StemSource& what, int mp3QualityIndex,
                  const juce::File& lameExe, std::function<bool (double)> progress, juce::String& error,
                  double startSeconds = 0.0, double endSeconds = -1.0); // range: used by Export Song
+    // older form: onlyTrack = -1 for the full mix, otherwise that track as a stem
+    bool render (const std::vector<RenderTarget>& targets, int onlyTrack, int mp3QualityIndex,
+                 const juce::File& lameExe, std::function<bool (double)> progress, juce::String& error,
+                 double startSeconds = 0.0, double endSeconds = -1.0);
 
     // ---- persistence ----
     std::unique_ptr<juce::XmlElement> saveProject() const;
@@ -248,7 +320,11 @@ private:
     void renderTracks (int numSamples, juce::int64 pos, bool play,
                        const float* const* inputs, int numIn,
                        const juce::MidiBuffer* live, const juce::MidiBuffer* preview,
-                       int onlyTrack, bool realtime);
+                       const StemSource& stem, bool realtime);
+    void processChain (std::vector<PluginSlot>& chain, juce::AudioBuffer<float>& buf, int n);
+    void prepareChain (std::vector<PluginSlot>& chain, juce::AudioBuffer<float>& buf);
+    void forEachPlugin (const std::function<void (juce::AudioPluginInstance&)>& fn);
+    std::unique_ptr<juce::AudioPluginInstance> createPlugin (const juce::PluginDescription& desc, juce::String& error);
     void prepareTrack (Track& t);
     void prepareAll();
     void loadClipData (AudioClip& c, juce::String& error);
@@ -281,6 +357,9 @@ private:
 
     juce::CriticalSection lock;
     juce::OwnedArray<Track> tracks;
+    juce::OwnedArray<Bus> buses;
+    std::vector<PluginSlot> masterFx;
+    juce::MidiBuffer emptyMidi;
     std::vector<Region> regions;
 
     double sampleRate = 44100.0;

@@ -16,7 +16,7 @@ Engine::Engine()
 {
     midiInput.reset (sampleRate);
     previewInput.reset (sampleRate);
-    master.setSize (2, maxBlock);
+    master.setSize (8, maxBlock);   // extra channels for master FX with side inputs
     zeros.assign ((size_t) maxBlock, 0.0f);
     liveMidi.ensureSize (4096);
     previewMidi.ensureSize (4096);
@@ -67,11 +67,17 @@ void Engine::shutdown()
     deviceManager.closeAudioDevice();
 
     OwnedArray<Track> old;
+    OwnedArray<Bus> oldBuses;
+    std::vector<PluginSlot> oldFx;
     {
         const ScopedLock sl (lock);
         old.swapWith (tracks);
+        oldBuses.swapWith (buses);
+        oldFx.swap (masterFx);
     }
     old.clear();
+    oldBuses.clear();
+    oldFx.clear();
     writerThread.stopThread (2000);
 }
 
@@ -86,7 +92,9 @@ void Engine::prepareTrack (Track& t)
         slot.instance->prepareToPlay (sampleRate, blockSize);
         maxCh = jmax (maxCh, slot.instance->getTotalNumInputChannels(), slot.instance->getTotalNumOutputChannels());
     }
-    t.scratch.setSize (jmin (maxCh, 32), maxBlock, false, true, true);
+    t.scratch.setSize (jmin (maxCh, 64), maxBlock, false, true, true);
+    t.fxScratch.setSize (8, maxBlock, false, true, true);
+    for (auto* so : t.subOuts) prepareChain (so->fx, so->buf);
     t.midi.ensureSize (8192);
     if (t.recEvents.capacity() < 65536)
         t.recEvents.reserve (65536);
@@ -96,6 +104,34 @@ void Engine::prepareAll()
 {
     for (auto* t : tracks)
         prepareTrack (*t);
+    for (auto* b : buses)
+        prepareChain (b->fx, b->buf);
+    prepareChain (masterFx, master);
+}
+
+void Engine::prepareChain (std::vector<PluginSlot>& chain, AudioBuffer<float>& buf)
+{
+    int maxCh = 2;
+    for (auto& slot : chain)
+    {
+        if (slot.instance == nullptr) continue;
+        slot.instance->setPlayHead (this);
+        slot.instance->prepareToPlay (sampleRate, blockSize);
+        maxCh = jmax (maxCh, slot.instance->getTotalNumInputChannels(), slot.instance->getTotalNumOutputChannels());
+    }
+    buf.setSize (jlimit (8, 32, maxCh), maxBlock, true, true, true);
+}
+
+void Engine::forEachPlugin (const std::function<void (AudioPluginInstance&)>& fn)
+{
+    auto chain = [&] (std::vector<PluginSlot>& c) { for (auto& s : c) if (s.instance != nullptr) fn (*s.instance); };
+    for (auto* t : tracks)
+    {
+        chain (t->plugins);
+        for (auto* so : t->subOuts) chain (so->fx);
+    }
+    for (auto* b : buses) chain (b->fx);
+    chain (masterFx);
 }
 
 void Engine::audioDeviceAboutToStart (AudioIODevice* device)
@@ -125,10 +161,7 @@ void Engine::audioDeviceAboutToStart (AudioIODevice* device)
 void Engine::audioDeviceStopped()
 {
     const ScopedLock sl (lock);
-    for (auto* t : tracks)
-        for (auto& slot : t->plugins)
-            if (slot.instance != nullptr)
-                slot.instance->releaseResources();
+    forEachPlugin ([] (AudioPluginInstance& p) { p.releaseResources(); });
 }
 
 //==============================================================================
@@ -169,11 +202,17 @@ void Engine::clearProject()
 {
     stop();
     OwnedArray<Track> old;
+    OwnedArray<Bus> oldBuses;
+    std::vector<PluginSlot> oldFx;
     {
         const ScopedLock sl (lock);
         old.swapWith (tracks);
+        oldBuses.swapWith (buses);
+        oldFx.swap (masterFx);
     }
     old.clear();
+    oldBuses.clear();
+    oldFx.clear();
     clearUndoHistory();
     position = 0;
     bpm = 120.0;
@@ -367,7 +406,7 @@ void Engine::splitClipsAt (Track& t, double seconds)
 }
 
 //==============================================================================
-AudioPluginInstance* Engine::addPlugin (Track& t, const PluginDescription& desc, String& error)
+std::unique_ptr<AudioPluginInstance> Engine::createPlugin (const PluginDescription& desc, String& error)
 {
     auto inst = formatManager.createPluginInstance (desc, sampleRate, blockSize, error);
     if (inst == nullptr)
@@ -383,9 +422,16 @@ AudioPluginInstance* Engine::addPlugin (Track& t, const PluginDescription& desc,
 
     inst->setPlayHead (this);
     inst->prepareToPlay (sampleRate, blockSize);
+    return inst;
+}
+
+AudioPluginInstance* Engine::addPlugin (Track& t, const PluginDescription& desc, String& error)
+{
+    auto inst = createPlugin (desc, error);
+    if (inst == nullptr) return nullptr;
     auto* raw = inst.get();
 
-    const int need = jmin (32, jmax (2, inst->getTotalNumInputChannels(), inst->getTotalNumOutputChannels()));
+    const int need = jmin (64, jmax (2, inst->getTotalNumInputChannels(), inst->getTotalNumOutputChannels()));
     {
         const ScopedLock sl (lock);
         if (t.scratch.getNumChannels() < need)
@@ -394,6 +440,183 @@ AudioPluginInstance* Engine::addPlugin (Track& t, const PluginDescription& desc,
     }
     sendChangeMessage();
     return raw;
+}
+
+AudioPluginInstance* Engine::addChainPlugin (std::vector<PluginSlot>& chain, AudioBuffer<float>& buf,
+                                             const PluginDescription& desc, String& error)
+{
+    auto inst = createPlugin (desc, error);
+    if (inst == nullptr) return nullptr;
+    auto* raw = inst.get();
+    const int need = jlimit (8, 32, jmax (inst->getTotalNumInputChannels(), inst->getTotalNumOutputChannels()));
+    {
+        const ScopedLock sl (lock);
+        if (buf.getNumChannels() < need)
+            buf.setSize (need, maxBlock, true, true, true);
+        chain.push_back ({ std::move (inst), false, desc });
+    }
+    sendChangeMessage();
+    return raw;
+}
+
+std::unique_ptr<AudioPluginInstance> Engine::takeChainPlugin (std::vector<PluginSlot>& chain, int slot)
+{
+    std::unique_ptr<AudioPluginInstance> out;
+    {
+        const ScopedLock sl (lock);
+        if (! isPositiveAndBelow (slot, (int) chain.size())) return {};
+        out = std::move (chain[(size_t) slot].instance);
+        chain.erase (chain.begin() + slot);
+    }
+    if (out != nullptr)
+        out->releaseResources();
+    sendChangeMessage();
+    return out;
+}
+
+//==============================================================================
+// Multi-out instruments
+bool Engine::enableMultiOut (Track& t, String& error)
+{
+    AudioPluginInstance* inst = t.plugins.empty() ? nullptr : t.plugins[0].instance.get();
+    if (inst == nullptr)
+    {
+        error = "Load an instrument on this track first.";
+        return false;
+    }
+
+    std::vector<std::unique_ptr<SubOut>> made;
+    {
+        const ScopedLock sl (lock);
+        inst->releaseResources();
+
+        // turn on every output bus the plugin offers (main stays stereo)
+        auto layout = inst->getBusesLayout();
+        for (int b = 1; b < layout.outputBuses.size(); ++b)
+            if (auto* bus = inst->getBus (false, b))
+            {
+                auto def = bus->getDefaultLayout();
+                layout.outputBuses.getReference (b) = def.isDisabled() ? AudioChannelSet::stereo() : def;
+            }
+        if (! inst->setBusesLayout (layout))
+            inst->enableAllBuses();
+        inst->prepareToPlay (sampleRate, blockSize);
+
+        auto addPairs = [&] (const String& base, int first, int count, bool numbered)
+        {
+            // split a wide bus into stereo pairs (and a mono one if it's odd)
+            for (int c = 0; c < count; c += 2)
+            {
+                auto so = std::make_unique<SubOut>();
+                so->firstChannel = first + c;
+                so->numChannels = jmin (2, count - c);
+                so->name = numbered ? base + " " + String (first + c + 1) + (so->numChannels == 2 ? "/" + String (first + c + 2) : String())
+                                    : base;
+                made.push_back (std::move (so));
+            }
+        };
+
+        // a main bus wider than stereo: its channels past 1/2 are extra outputs
+        if (auto* mainBus = inst->getBus (false, 0))
+            if (mainBus->isEnabled() && mainBus->getNumberOfChannels() > 2)
+                addPairs ("Out", 2, mainBus->getNumberOfChannels() - 2, true);
+
+        for (int b = 1; b < inst->getBusCount (false); ++b)
+        {
+            auto* bus = inst->getBus (false, b);
+            if (bus == nullptr || ! bus->isEnabled() || bus->getNumberOfChannels() == 0) continue;
+            const int first = bus->getChannelIndexInProcessBlockBuffer (0);
+            const int n = bus->getNumberOfChannels();
+            auto name = bus->getName().trim();
+            if (name.isEmpty()) name = "Out";
+            if (n <= 2) addPairs (name, first, n, false);
+            else        addPairs (name, first, n, true);
+        }
+    }
+
+    if (made.empty())
+    {
+        error = inst->getName() + " didn't offer any extra outputs. Some instruments only show them once you route "
+                "kit pieces / instruments to separate outputs inside the plugin.";
+        prepareTrack (t);
+        return false;
+    }
+
+    {
+        const ScopedLock sl (lock);
+        t.subOuts.clear();
+        for (auto& so : made) t.subOuts.add (so.release());
+        prepareTrack (t);
+        t.needNotesOff = true;
+    }
+    sendChangeMessage();
+    return true;
+}
+
+void Engine::disableMultiOut (Track& t)
+{
+    OwnedArray<SubOut> old;
+    {
+        const ScopedLock sl (lock);
+        old.swapWith (t.subOuts);
+        if (! t.plugins.empty() && t.plugins[0].instance != nullptr)
+        {
+            auto* inst = t.plugins[0].instance.get();
+            inst->releaseResources();
+            auto layout = inst->getBusesLayout();
+            for (int b = 1; b < layout.outputBuses.size(); ++b)
+                layout.outputBuses.getReference (b) = AudioChannelSet::disabled();
+            inst->setBusesLayout (layout);   // if the plugin insists on its outputs, they're just ignored
+        }
+        prepareTrack (t);
+    }
+    old.clear();
+    sendChangeMessage();
+}
+
+//==============================================================================
+// Buses
+Bus* Engine::addBus (const String& name)
+{
+    auto b = std::make_unique<Bus>();
+    b->name = name.isNotEmpty() ? name : "Bus " + String (buses.size() + 1);
+    prepareChain (b->fx, b->buf);
+    auto* raw = b.get();
+    {
+        const ScopedLock sl (lock);
+        buses.add (b.release());
+    }
+    sendChangeMessage();
+    return raw;
+}
+
+void Engine::removeBus (int index)
+{
+    std::unique_ptr<Bus> doomed;
+    {
+        const ScopedLock sl (lock);
+        if (! isPositiveAndBelow (index, buses.size())) return;
+        auto fixOutput = [index] (int& o) { if (o == index) o = -1; else if (o > index) --o; };
+        auto fixSends = [index] (std::vector<Send>& ss)
+        {
+            ss.erase (std::remove_if (ss.begin(), ss.end(), [index] (auto& x) { return x.bus == index; }), ss.end());
+            for (auto& x : ss) if (x.bus > index) --x.bus;
+        };
+        for (auto* t : tracks)
+        {
+            fixOutput (t->output);
+            fixSends (t->sends);
+            for (auto* so : t->subOuts) { fixOutput (so->output); fixSends (so->sends); }
+        }
+        doomed.reset (buses.removeAndReturn (index));
+    }
+    doomed.reset();
+    sendChangeMessage();
+}
+
+String Engine::outputName (int output) const
+{
+    return isPositiveAndBelow (output, buses.size()) ? buses[output]->name : String ("Master");
 }
 
 std::unique_ptr<AudioPluginInstance> Engine::takePlugin (Track& t, int slot)
@@ -924,7 +1147,7 @@ void Engine::audioDeviceIOCallbackWithContext (const float* const* inputs, int n
             }
         }
 
-        renderTracks (n, pos, play, in, inCount, live, prev, -1, true);
+        renderTracks (n, pos, play, in, inCount, live, prev, StemSource{}, true);
 
         if (numOut >= 2)
         {
@@ -945,15 +1168,80 @@ void Engine::audioDeviceIOCallbackWithContext (const float* const* inputs, int n
         position = pos;
 }
 
+void Engine::processChain (std::vector<PluginSlot>& chain, AudioBuffer<float>& buf, int n)
+{
+    for (auto& slot : chain)
+    {
+        if (slot.bypassed || slot.instance == nullptr) continue;
+        auto* p = slot.instance.get();
+        const int need = jlimit (1, buf.getNumChannels(), jmax (p->getTotalNumInputChannels(), p->getTotalNumOutputChannels()));
+        for (int ch = 2; ch < need; ++ch) buf.clear (ch, 0, n);   // side inputs get silence
+        AudioBuffer<float> view (buf.getArrayOfWritePointers(), need, n);
+        emptyMidi.clear();
+        p->processBlock (view, emptyMidi);
+        if (p->getTotalNumOutputChannels() == 1) buf.copyFrom (1, 0, buf, 0, 0, n);
+    }
+}
+
+static float peakOf (const float* d, int n)
+{
+    auto r = FloatVectorOperations::findMinAndMax (d, n);
+    return jmax (-r.getStart(), r.getEnd());
+}
+
 void Engine::renderTracks (int n, int64 pos, bool play, const float* const* inputs, int numIn,
-                           const MidiBuffer* live, const MidiBuffer* preview, int onlyTrack, bool realtime)
+                           const MidiBuffer* live, const MidiBuffer* preview, const StemSource& stem, bool realtime)
 {
     renderPos = pos;
     renderPlaying = play;
     master.clear (0, n);
 
+    const bool singleStem = stem.kind == StemSource::Track || stem.kind == StemSource::SubOut;
     bool anySolo = false;
-    for (auto* t : tracks) anySolo = anySolo || t->solo;
+    for (auto* t : tracks)
+    {
+        anySolo = anySolo || t->solo;
+        for (auto* so : t->subOuts) anySolo = anySolo || so->solo;
+    }
+    for (auto* b : buses)
+        for (int ch = 0; ch < 2; ++ch) b->buf.clear (ch, 0, n);
+
+    // sends a channel's stereo signal to its output (master or a bus) and its sends
+    auto busBuf = [&] (int b) -> AudioBuffer<float>* { return isPositiveAndBelow (b, buses.size()) ? &buses[b]->buf : nullptr; };
+    auto route = [&] (const float* L, const float* R, float volumeDb, float pan, bool audible, int output,
+                      const std::vector<Send>& sends, std::atomic<float>& pkL, std::atomic<float>& pkR, bool isTheStem)
+    {
+        const float g = Decibels::decibelsToGain (volumeDb, -96.0f);
+        const float gl = g * jmin (1.0f, 1.0f - pan), gr = g * jmin (1.0f, 1.0f + pan);
+        if (realtime)
+        {
+            pkL = jmax (pkL.load(), audible ? peakOf (L, n) * gl : 0.0f);
+            pkR = jmax (pkR.load(), audible ? peakOf (R, n) * gr : 0.0f);
+        }
+        if (singleStem)
+        {
+            if (isTheStem) { master.addFrom (0, 0, L, n, gl); master.addFrom (1, 0, R, n, gr); }
+            return;
+        }
+        if (! audible) return;
+        for (auto& sd : sends)
+            if (auto* b = busBuf (sd.bus))
+            {
+                const float sg = Decibels::decibelsToGain (sd.levelDb, -96.0f);
+                b->addFrom (0, 0, L, n, sd.pre ? sg : sg * gl);
+                b->addFrom (1, 0, R, n, sd.pre ? sg : sg * gr);
+            }
+        if (auto* b = busBuf (output))
+        {
+            b->addFrom (0, 0, L, n, gl);
+            b->addFrom (1, 0, R, n, gr);
+        }
+        else if (stem.kind != StemSource::Bus)   // a bus stem only takes what reaches that bus
+        {
+            master.addFrom (0, 0, L, n, gl);
+            master.addFrom (1, 0, R, n, gr);
+        }
+    };
 
     const double spb = samplesPerBeat();
     const int prevTrack = previewTrack.load();
@@ -962,7 +1250,7 @@ void Engine::renderTracks (int n, int64 pos, bool play, const float* const* inpu
 
     for (int i = 0; i < tracks.size(); ++i)
     {
-        if (onlyTrack >= 0 && i != onlyTrack) continue;
+        if (singleStem && i != stem.track) continue;
         auto& t = *tracks[i];
         auto& buf = t.scratch;
         for (int ch = 0; ch < buf.getNumChannels(); ++ch)
@@ -1080,40 +1368,85 @@ void Engine::renderTracks (int n, int64 pos, bool play, const float* const* inpu
             else if (msg.isNoteOff()) t.activeNotes.reset ((size_t) msg.getNoteNumber());
         }
 
-        for (auto& slot : t.plugins)
+        // instrument + FX
+        for (size_t si = 0; si < t.plugins.size(); ++si)
         {
+            auto& slot = t.plugins[si];
             if (slot.bypassed || slot.instance == nullptr) continue;
             auto* p = slot.instance.get();
-            const int need = jlimit (1, buf.getNumChannels(),
+            // after a multi-out instrument, FX run on a copy of the main pair so the extra outputs stay intact
+            const bool isolate = si > 0 && ! t.subOuts.isEmpty();
+            auto& target = isolate ? t.fxScratch : buf;
+            if (isolate)
+                for (int ch = 0; ch < target.getNumChannels(); ++ch)
+                {
+                    if (ch < 2) target.copyFrom (ch, 0, buf, ch, 0, n);
+                    else        target.clear (ch, 0, n);
+                }
+            const int need = jlimit (1, target.getNumChannels(),
                                      jmax (p->getTotalNumInputChannels(), p->getTotalNumOutputChannels()));
-            for (int ch = 2; ch < need; ++ch)
-                buf.clear (ch, 0, n);
+            if (! isolate)
+                for (int ch = 2; ch < need; ++ch)
+                    target.clear (ch, 0, n);
 
-            AudioBuffer<float> view (buf.getArrayOfWritePointers(), need, n);
+            AudioBuffer<float> view (target.getArrayOfWritePointers(), need, n);
             p->processBlock (view, midi);
 
             if (p->getTotalNumOutputChannels() == 1)
-                buf.copyFrom (1, 0, buf, 0, 0, n);
+                target.copyFrom (1, 0, target, 0, 0, n);
+            if (isolate)
+            {
+                buf.copyFrom (0, 0, target, 0, 0, n);
+                buf.copyFrom (1, 0, target, 1, 0, n);
+            }
         }
 
-        const bool audible = onlyTrack >= 0 || (! t.mute && (! anySolo || t.solo));
-        const float g = Decibels::decibelsToGain (t.volumeDb, -96.0f);
-        const float gl = g * jmin (1.0f, 1.0f - t.pan);
-        const float gr = g * jmin (1.0f, 1.0f + t.pan);
+        const bool trackAudible = singleStem || (! t.mute && (! anySolo || t.solo));
+        route (buf.getReadPointer (0), buf.getReadPointer (1), t.volumeDb, t.pan, trackAudible, t.output, t.sends,
+               t.peakL, t.peakR, stem.kind == StemSource::Track && stem.track == i);
 
-        if (realtime)
+        // the instrument's extra outputs
+        for (int si = 0; si < t.subOuts.size(); ++si)
         {
-            const float pl = buf.getMagnitude (0, 0, n) * gl;
-            const float pr = buf.getMagnitude (1, 0, n) * gr;
-            t.peakL = jmax (t.peakL.load(), audible ? pl : 0.0f);
-            t.peakR = jmax (t.peakR.load(), audible ? pr : 0.0f);
+            auto& so = *t.subOuts[si];
+            auto& sb = so.buf;
+            const int src = so.firstChannel;
+            if (src >= buf.getNumChannels()) continue;
+            const int srcR = (so.numChannels > 1 && src + 1 < buf.getNumChannels()) ? src + 1 : src;
+            sb.copyFrom (0, 0, buf, src, 0, n);
+            sb.copyFrom (1, 0, buf, srcR, 0, n);
+            for (int ch = 2; ch < sb.getNumChannels(); ++ch) sb.clear (ch, 0, n);
+            processChain (so.fx, sb, n);
+            const bool aud = singleStem || (! t.mute && ! so.mute && (! anySolo || t.solo || so.solo));
+            route (sb.getReadPointer (0), sb.getReadPointer (1), so.volumeDb, so.pan, aud, so.output, so.sends,
+                   so.peakL, so.peakR, stem.kind == StemSource::SubOut && stem.track == i && stem.sub == si);
+        }
+    }
+
+    // buses into the master
+    if (! singleStem)
+        for (int bi = 0; bi < buses.size(); ++bi)
+        {
+            auto& b = *buses[bi];
+            processChain (b.fx, b.buf, n);
+            const float g = Decibels::decibelsToGain (b.volumeDb, -96.0f);
+            const float gl = g * jmin (1.0f, 1.0f - b.pan), gr = g * jmin (1.0f, 1.0f + b.pan);
+            if (realtime)
+            {
+                b.peakL = jmax (b.peakL.load(), b.mute ? 0.0f : b.buf.getMagnitude (0, 0, n) * gl);
+                b.peakR = jmax (b.peakR.load(), b.mute ? 0.0f : b.buf.getMagnitude (1, 0, n) * gr);
+            }
+            if (b.mute || (stem.kind == StemSource::Bus && bi != stem.bus)) continue;
+            master.addFrom (0, 0, b.buf, 0, 0, n, gl);
+            master.addFrom (1, 0, b.buf, 1, 0, n, gr);
         }
 
-        if (audible)
-        {
-            master.addFrom (0, 0, buf, 0, 0, n, gl);
-            master.addFrom (1, 0, buf, 1, 0, n, gr);
-        }
+    // master FX and fader: the full mix only (stems are each channel's own output)
+    if (stem.kind == StemSource::Mix)
+    {
+        processChain (masterFx, master, n);
+        master.applyGain (0, 0, n, Decibels::decibelsToGain (masterGainDb.load(), -96.0f));
+        master.applyGain (1, 0, n, Decibels::decibelsToGain (masterGainDb.load(), -96.0f));
     }
 
     // metronome
@@ -1147,7 +1480,6 @@ void Engine::renderTracks (int n, int64 pos, bool play, const float* const* inpu
         clickRemaining = 0;
     }
 
-    master.applyGain (0, n, Decibels::decibelsToGain (masterGainDb.load(), -96.0f));
     if (realtime)
     {
         masterPeakL = jmax (masterPeakL.load(), master.getMagnitude (0, 0, n));
@@ -1157,6 +1489,15 @@ void Engine::renderTracks (int n, int64 pos, bool play, const float* const* inpu
 
 //==============================================================================
 bool Engine::render (const std::vector<RenderTarget>& targets, int onlyTrack, int mp3QualityIndex,
+                     const File& lameExe, std::function<bool (double)> progress, String& error,
+                     double startSeconds, double endSeconds)
+{
+    StemSource what;
+    if (onlyTrack >= 0) { what.kind = StemSource::Track; what.track = onlyTrack; }
+    return render (targets, what, mp3QualityIndex, lameExe, std::move (progress), error, startSeconds, endSeconds);
+}
+
+bool Engine::render (const std::vector<RenderTarget>& targets, const StemSource& what, int mp3QualityIndex,
                      const File& lameExe, std::function<bool (double)> progress, String& error,
                      double startSeconds, double endSeconds)
 {
@@ -1182,12 +1523,12 @@ bool Engine::render (const std::vector<RenderTarget>& targets, int onlyTrack, in
                 return false;
             }
             LAMEEncoderAudioFormat fmt (lameExe);
-            w = fmt.createWriterFor (stream.get(), sampleRate, 2, 16, {}, mp3QualityIndex);
+            w = fmt.createWriterFor (stream.get(), sampleRate, target.mono ? 1 : 2, 16, {}, mp3QualityIndex);
         }
         else
         {
             WavAudioFormat fmt;
-            w = fmt.createWriterFor (stream.get(), sampleRate, 2, 24, {}, 0);
+            w = fmt.createWriterFor (stream.get(), sampleRate, target.mono ? 1 : 2, 24, {}, 0);
         }
 
         if (w == nullptr)
@@ -1200,20 +1541,13 @@ bool Engine::render (const std::vector<RenderTarget>& targets, int onlyTrack, in
     }
 
     bool cancelled = false;
+    AudioBuffer<float> monoBuf (1, maxBlock);
     {
         offline = true;
         const ScopedLock sl (lock);
 
-        for (auto* t : tracks)
-        {
-            for (auto& slot : t->plugins)
-                if (slot.instance != nullptr)
-                {
-                    slot.instance->setNonRealtime (true);
-                    slot.instance->reset();
-                }
-            t->needNotesOff = true;
-        }
+        forEachPlugin ([] (AudioPluginInstance& p) { p.setNonRealtime (true); p.reset(); });
+        for (auto* t : tracks) t->needNotesOff = true;
         chasePending = true;   // an export that starts mid-song still gets held notes / current programs
 
         const int64 total = endSeconds > 0.0 ? (int64) (endSeconds * sampleRate)
@@ -1223,9 +1557,22 @@ bool Engine::render (const std::vector<RenderTarget>& targets, int onlyTrack, in
         while (pos < total)
         {
             const int n = (int) jmin ((int64) blockSize, total - pos);
-            renderTracks (n, pos, true, nullptr, 0, nullptr, nullptr, onlyTrack, false);
-            for (auto& w : writers)
-                w->writeFromAudioSampleBuffer (master, 0, n);
+            renderTracks (n, pos, true, nullptr, 0, nullptr, nullptr, what, false);
+            for (size_t wi = 0; wi < writers.size(); ++wi)
+            {
+                if (targets[wi].mono)
+                {
+                    monoBuf.copyFrom (0, 0, master, 0, 0, n);
+                    monoBuf.addFrom (0, 0, master, 1, 0, n);
+                    monoBuf.applyGain (0, 0, n, 0.5f);
+                    writers[wi]->writeFromAudioSampleBuffer (monoBuf, 0, n);
+                }
+                else
+                {
+                    AudioBuffer<float> stereoView (master.getArrayOfWritePointers(), 2, n);
+                    writers[wi]->writeFromAudioSampleBuffer (stereoView, 0, n);
+                }
+            }
             pos += n;
 
             if (progress && ! progress ((double) (pos - first) / (double) jmax ((int64) 1, total - first)))
@@ -1235,16 +1582,8 @@ bool Engine::render (const std::vector<RenderTarget>& targets, int onlyTrack, in
             }
         }
 
-        for (auto* t : tracks)
-        {
-            for (auto& slot : t->plugins)
-                if (slot.instance != nullptr)
-                {
-                    slot.instance->setNonRealtime (false);
-                    slot.instance->reset();
-                }
-            t->needNotesOff = true;
-        }
+        forEachPlugin ([] (AudioPluginInstance& p) { p.setNonRealtime (false); p.reset(); });
+        for (auto* t : tracks) t->needNotesOff = true;
         offline = false;
     }
 
@@ -1260,6 +1599,39 @@ bool Engine::render (const std::vector<RenderTarget>& targets, int onlyTrack, in
 }
 
 //==============================================================================
+static void saveChain (XmlElement& parent, const std::vector<PluginSlot>& chain)
+{
+    for (auto& slot : chain)
+    {
+        if (slot.instance == nullptr) continue;
+        auto* pe = parent.createNewChildElement ("Plugin");
+        pe->setAttribute ("bypass", slot.bypassed);
+        pe->addChildElement (slot.desc.createXml().release());
+        MemoryBlock mb;
+        slot.instance->getStateInformation (mb);
+        pe->createNewChildElement ("State")->addTextElement (mb.toBase64Encoding());
+    }
+}
+
+static void saveSends (XmlElement& parent, const std::vector<Send>& sends)
+{
+    for (auto& sd : sends)
+    {
+        auto* e = parent.createNewChildElement ("Send");
+        e->setAttribute ("bus", sd.bus);
+        e->setAttribute ("level", (double) sd.levelDb);
+        e->setAttribute ("pre", sd.pre);
+    }
+}
+
+static std::vector<Send> loadSends (const XmlElement& parent)
+{
+    std::vector<Send> out;
+    for (auto* e : parent.getChildWithTagNameIterator ("Send"))
+        out.push_back ({ e->getIntAttribute ("bus"), (float) e->getDoubleAttribute ("level"), e->getBoolAttribute ("pre") });
+    return out;
+}
+
 std::unique_ptr<XmlElement> Engine::saveProject() const
 {
     auto xml = std::make_unique<XmlElement> ("ShedProject");
@@ -1284,15 +1656,21 @@ std::unique_ptr<XmlElement> Engine::saveProject() const
         te->setAttribute ("midiCh", t->midiChannel);
         te->setAttribute ("liveMidiDev", t->liveMidiDevice);
 
-        for (auto& slot : t->plugins)
+        te->setAttribute ("output", t->output);
+        te->setAttribute ("subOutsOpen", t->subOutsOpen);
+        saveChain (*te, t->plugins);
+        saveSends (*te, t->sends);
+        for (auto* so : t->subOuts)
         {
-            if (slot.instance == nullptr) continue;
-            auto* pe = te->createNewChildElement ("Plugin");
-            pe->setAttribute ("bypass", slot.bypassed);
-            pe->addChildElement (slot.desc.createXml().release());
-            MemoryBlock mb;
-            slot.instance->getStateInformation (mb);
-            pe->createNewChildElement ("State")->addTextElement (mb.toBase64Encoding());
+            auto* se = te->createNewChildElement ("SubOut");
+            se->setAttribute ("name", so->name);
+            se->setAttribute ("volume", (double) so->volumeDb);
+            se->setAttribute ("pan", (double) so->pan);
+            se->setAttribute ("mute", so->mute);
+            se->setAttribute ("solo", so->solo);
+            se->setAttribute ("output", so->output);
+            saveSends (*se, so->sends);
+            saveChain (*se, so->fx);
         }
 
         for (auto* c : t->audioClips)
@@ -1328,6 +1706,17 @@ std::unique_ptr<XmlElement> Engine::saveProject() const
             }
         }
     }
+    for (auto* b : buses)
+    {
+        auto* be = xml->createNewChildElement ("Bus");
+        be->setAttribute ("name", b->name);
+        be->setAttribute ("volume", (double) b->volumeDb);
+        be->setAttribute ("pan", (double) b->pan);
+        be->setAttribute ("mute", b->mute);
+        saveChain (*be, b->fx);
+    }
+    if (! masterFx.empty())
+        saveChain (*xml->createNewChildElement ("MasterFX"), masterFx);
     for (auto& r : regions)
         xml->addChildElement (songmap::regionToXml (r).release());
     return xml;
@@ -1346,6 +1735,41 @@ bool Engine::loadProject (const XmlElement& xml, StringArray& problems)
     masterGainDb = (float) xml.getDoubleAttribute ("master", 0.0);
     metronomeOn = xml.getBoolAttribute ("metronome", false);
 
+    // plugins of an FX chain: add = how to add one; returns it (or null)
+    auto loadChain = [&] (const XmlElement& parent, const String& owner,
+                          std::function<AudioPluginInstance* (const PluginDescription&, String&)> add,
+                          std::vector<PluginSlot>& chain)
+    {
+        for (auto* pe : parent.getChildWithTagNameIterator ("Plugin"))
+        {
+            PluginDescription desc;
+            auto* de = pe->getChildByName ("PLUGIN");
+            if (de == nullptr || ! desc.loadFromXml (*de)) continue;
+            String err;
+            auto* inst = add (desc, err);
+            if (inst == nullptr) { problems.add (owner + ": " + desc.name + " (" + err + ")"); continue; }
+            const ScopedLock sl (lock);
+            if (auto* se = pe->getChildByName ("State"))
+            {
+                MemoryBlock mb;
+                if (mb.fromBase64Encoding (se->getAllSubText()))
+                    inst->setStateInformation (mb.getData(), (int) mb.getSize());
+            }
+            chain.back().bypassed = pe->getBoolAttribute ("bypass");
+        }
+    };
+
+    for (auto* be : xml.getChildWithTagNameIterator ("Bus"))
+    {
+        auto* b = addBus (be->getStringAttribute ("name"));
+        b->volumeDb = (float) be->getDoubleAttribute ("volume");
+        b->pan = (float) be->getDoubleAttribute ("pan");
+        b->mute = be->getBoolAttribute ("mute");
+        loadChain (*be, b->name, [this, b] (auto& d, auto& e) { return addChainPlugin (b->fx, b->buf, d, e); }, b->fx);
+    }
+    if (auto* me = xml.getChildByName ("MasterFX"))
+        loadChain (*me, "Master", [this] (auto& d, auto& e) { return addChainPlugin (masterFx, master, d, e); }, masterFx);
+
     for (auto* te : xml.getChildWithTagNameIterator ("Track"))
     {
         const auto type = te->getStringAttribute ("type") == "midi" ? TrackType::Midi : TrackType::Audio;
@@ -1362,30 +1786,40 @@ bool Engine::loadProject (const XmlElement& xml, StringArray& problems)
             t->liveOut = te->getStringAttribute ("liveOut");
             t->midiChannel = juce::jlimit (1, 16, te->getIntAttribute ("midiCh", 1));
             t->liveMidiDevice = te->getStringAttribute ("liveMidiDev");
+            t->output = te->getIntAttribute ("output", -1);
+            t->subOutsOpen = te->getBoolAttribute ("subOutsOpen", true);
+            t->sends = loadSends (*te);
         }
 
-        for (auto* pe : te->getChildWithTagNameIterator ("Plugin"))
+        loadChain (*te, t->name, [this, t] (auto& d, auto& e) { return addPlugin (*t, d, e); }, t->plugins);
+
+        // multi-out: turn the outputs back on (after the plugin state, which can decide what it offers), then
+        // put each saved sub-output's settings back, matched by name where possible
+        if (te->getChildByName ("SubOut") != nullptr)
         {
-            PluginDescription desc;
-            auto* de = pe->getChildByName ("PLUGIN");
-            if (de == nullptr || ! desc.loadFromXml (*de)) continue;
-
             String err;
-            auto* inst = addPlugin (*t, desc, err);
-            if (inst == nullptr)
+            if (! enableMultiOut (*t, err))
+                problems.add (t->name + ": couldn't restore multiple outputs (" + err + ")");
+            int idx = 0;
+            for (auto* se : te->getChildWithTagNameIterator ("SubOut"))
             {
-                problems.add (t->name + ": " + desc.name + " (" + err + ")");
-                continue;
+                SubOut* so = nullptr;
+                for (auto* cand : t->subOuts) if (cand->name == se->getStringAttribute ("name")) { so = cand; break; }
+                if (so == nullptr && idx < t->subOuts.size()) so = t->subOuts[idx];
+                ++idx;
+                if (so == nullptr) continue;
+                {
+                    const ScopedLock sl (lock);
+                    so->volumeDb = (float) se->getDoubleAttribute ("volume");
+                    so->pan = (float) se->getDoubleAttribute ("pan");
+                    so->mute = se->getBoolAttribute ("mute");
+                    so->solo = se->getBoolAttribute ("solo");
+                    so->output = se->getIntAttribute ("output", -1);
+                    so->sends = loadSends (*se);
+                }
+                loadChain (*se, t->name + " / " + so->name,
+                           [this, so] (auto& d, auto& e) { return addChainPlugin (so->fx, so->buf, d, e); }, so->fx);
             }
-
-            const ScopedLock sl (lock);
-            if (auto* se = pe->getChildByName ("State"))
-            {
-                MemoryBlock mb;
-                if (mb.fromBase64Encoding (se->getAllSubText()))
-                    inst->setStateInformation (mb.getData(), (int) mb.getSize());
-            }
-            t->plugins.back().bypassed = pe->getBoolAttribute ("bypass");
         }
 
         for (auto* ce : te->getChildWithTagNameIterator ("AudioClip"))

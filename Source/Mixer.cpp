@@ -582,7 +582,8 @@ public:
         auto add = [this] (Strip::Kind k, Track* t, SubOut* so, Bus* b, Component* parent)
         {
             auto s = std::make_unique<Strip> (engine, hooks, k, t, so, b);
-            s->onLayoutChange = [this] { MessageManager::callAsync ([safe = SafePointer<MixerPanel> (this)] { if (safe) safe->rebuild(); }); };
+            SafePointer<MixerPanel> safePanel (this);   // captured outside: MSVC misreads 'this' in nested lambdas
+            s->onLayoutChange = [safePanel] { MessageManager::callAsync ([safePanel] { if (safePanel) safePanel->rebuild(); }); };
             parent->addAndMakeVisible (*s);
             strips.push_back (std::move (s));
         };

@@ -3,6 +3,8 @@
 #include "RegionsEditor.h"
 #include "LiveExport.h"
 #include "Reaper.h"
+#include "ExportDialog.h"
+#include "PluginScanner.h"
 
 using namespace juce;
 
@@ -15,7 +17,7 @@ enum MenuIds
     idShortcuts = 50,
     idRegions = 60, idNewSong, idLiveExport, idLiveImport, idReaperImport, idReaperExport,
     idThemeSystem = 70, idThemeDark, idThemeLight, idAbout = 80,
-    idUndo = 90, idRedo, idImportMidi, idOverdub
+    idUndo = 90, idRedo, idImportMidi, idOverdub, idMixer, idInsertClip, idAddBus
 };
 
 //==============================================================================
@@ -50,7 +52,7 @@ public:
     struct Job
     {
         std::vector<Engine::RenderTarget> targets;
-        int track = -1;
+        Engine::StemSource what;
         String label;
     };
 
@@ -65,7 +67,7 @@ public:
             if (threadShouldExit()) { cancelled = true; return; }
             setStatusMessage ("Rendering " + jobs[k].label + " (" + String ((int) k + 1) + "/" + String ((int) jobs.size()) + ")");
             String err;
-            const bool ok = engine.render (jobs[k].targets, jobs[k].track, mp3Quality, lame,
+            const bool ok = engine.render (jobs[k].targets, jobs[k].what, mp3Quality, lame,
                                            [this, k] (double p)
                                            {
                                                setProgress ((k + p) / (double) jobs.size());
@@ -115,6 +117,8 @@ MainComponent::MainComponent (ApplicationProperties& props) : appProps (props), 
 {
     engine.initialise (appProps.getUserSettings());
     engine.midiOverdub = appProps.getUserSettings()->getBoolValue ("midiOverdub", true);
+    // plugins are loaded in a separate worker process while scanning, so one that crashes can't take Shed down
+    engine.getKnownPlugins().setCustomScanner (pluginscan::createOutOfProcessScanner());
     engine.getDeviceManager().addChangeListener (this);
     engine.getKnownPlugins().addChangeListener (this);
     engine.addChangeListener (this);
@@ -137,6 +141,7 @@ MainComponent::MainComponent (ApplicationProperties& props) : appProps (props), 
     setupButton (recB, "Record armed tracks (R)", [this] { engine.toggleRecord(); });
     setupButton (clickB, "Metronome (C)", [this] { engine.metronomeOn = clickB.getToggleState(); });
     setupButton (snapB, "Snap to grid (hold Shift while dragging to bypass)", [this] { arrange.snapEnabled = snapB.getToggleState(); });
+    setupButton (mixerB, "Mixer: buses, sends, master FX, multi-out instruments (X)", [this] { showMixer(); });
     clickB.setClickingTogglesState (true);
     snapB.setClickingTogglesState (true);
     snapB.setToggleState (true, dontSendNotification);
@@ -202,6 +207,7 @@ MainComponent::MainComponent (ApplicationProperties& props) : appProps (props), 
     arrange.onReaperDropped = [this] (const File& f) { confirmDiscard ([this, f] { openReaperAsProject (f); }); };
     arrange.onOpenPlugin = [this] (Track& t, int s) { openPluginWindow (t, s); };
     arrange.onRemovePlugin = [this] (Track& t, int s) { removePlugin (t, s); };
+    arrange.onToggleMultiOut = [this] (Track& t) { toggleMultiOut (t); };
     addAndMakeVisible (arrange);
 
     setWantsKeyboardFocus (true);
@@ -220,6 +226,7 @@ MainComponent::~MainComponent()
 {
     stopTimer();
     menuBar.setModel (nullptr);
+    mixer.reset();
     closeAllWindows();
     engine.getDeviceManager().removeChangeListener (this);
     engine.getKnownPlugins().removeChangeListener (this);
@@ -253,6 +260,8 @@ void MainComponent::resized()
     snapB.setBounds (bar.removeFromLeft (56));
     bar.removeFromLeft (4);
     gridBox.setBounds (bar.removeFromLeft (104).reduced (0, 2));
+    bar.removeFromLeft (8);
+    mixerB.setBounds (bar.removeFromLeft (60));
 
     bar.removeFromRight (30); // master meter, painted
     masterSlider.setBounds (bar.removeFromRight (150));
@@ -301,6 +310,8 @@ void MainComponent::timerCallback()
 
     if (std::abs (bpmSlider.getValue() - engine.getBpm()) > 0.01)
         bpmSlider.setValue (engine.getBpm(), dontSendNotification);
+    if (! masterSlider.isMouseButtonDown() && std::abs (masterSlider.getValue() - engine.masterGainDb.load()) > 0.05)
+        masterSlider.setValue (engine.masterGainDb.load(), dontSendNotification);
 
     static int cpuTick = 0;
     if (++cpuTick % 15 == 0)
@@ -375,6 +386,8 @@ bool MainComponent::keyPressed (const KeyPress& k)
     if (ch == 'r') { engine.toggleRecord(); return true; }
     if (ch == 's') { arrange.splitAtPlayhead(); return true; }
     if (ch == 'c') { clickB.setToggleState (! clickB.getToggleState(), sendNotificationSync); return true; }
+    if (ch == 'x') { showMixer(); return true; }
+    if (ch == 'n' || code == KeyPress::insertKey) { insertMidiClip(); return true; }
     if (ch == '=' || ch == '+') { arrange.zoomBy (1.3); return true; }
     if (ch == '-') { arrange.zoomBy (1.0 / 1.3); return true; }
     return false;
@@ -407,6 +420,7 @@ PopupMenu MainComponent::getMenuForIndex (int index, const String&)
         m.addItem (idUndo, "Undo " + engine.getUndoName() + "\tCtrl+Z", engine.canUndo());
         m.addItem (idRedo, "Redo " + engine.getRedoName() + "\tCtrl+Shift+Z", engine.canRedo());
         m.addSeparator();
+        m.addItem (idInsertClip, "Insert MIDI clip (time selection, or 4 bars)\tN");
         m.addItem (idSplit, "Split at playhead\tS");
         m.addItem (idDeleteClip, "Delete selected clip\tDel");
         m.addItem (idSnap, "Snap to grid", true, arrange.snapEnabled);
@@ -418,6 +432,9 @@ PopupMenu MainComponent::getMenuForIndex (int index, const String&)
     {
         m.addItem (idAddAudio, "Add audio track\tCtrl+T");
         m.addItem (idAddMidi, "Add MIDI track\tCtrl+M");
+        m.addItem (idAddBus, "Add bus");
+        m.addSeparator();
+        m.addItem (idMixer, "Mixer\tX");
         m.addSeparator();
         m.addItem (idDeleteTrack, "Delete selected track", arrange.getSelectedTrack() >= 0);
     }
@@ -465,6 +482,9 @@ void MainComponent::menuItemSelected (int id, int)
         case idSaveAs:        saveProject (true); break;
         case idImport:        importAudio(); break;
         case idImportMidi:    importMidiFile(); break;
+        case idMixer:         showMixer(); break;
+        case idInsertClip:    insertMidiClip(); break;
+        case idAddBus:        engine.addBus(); showMixer(); break;
         case idUndo:          doUndo (false); break;
         case idRedo:          doUndo (true); break;
         case idOverdub:
@@ -684,46 +704,18 @@ void MainComponent::showExportDialog()
     }
     if (engine.isPlaying()) engine.stop();
 
-    struct Opts
+    const auto defaultName = projectFile != File() ? projectFile.getFileNameWithoutExtension() : String ("Mix");
+    ExportDialog::show (engine, defaultName, [safe = SafePointer<MainComponent> (this)] (const ExportSettings& st)
     {
-        ToggleButton mixWav { "Master mix - WAV (24-bit)" }, mixMp3 { "Master mix - MP3" },
-                     stemsWav { "Stems - one WAV per track" }, stemsMp3 { "Stems - MP3 too" },
-                     skipMuted { "Skip muted tracks when exporting stems" };
-    };
-    auto opts = std::make_shared<Opts>();
-    for (auto* b : { &opts->mixWav, &opts->mixMp3, &opts->stemsWav, &opts->stemsMp3, &opts->skipMuted })
-        b->setSize (320, 24);
-    opts->mixWav.setToggleState (true, dontSendNotification);
-    opts->mixMp3.setToggleState (true, dontSendNotification);
-    opts->skipMuted.setToggleState (true, dontSendNotification);
+        if (safe == nullptr) return;
+        auto* self = safe.getComponent();
+        bool anyStem = false;
+        for (auto& sx : st.stems) anyStem = anyStem || sx.include;
+        const bool stems = anyStem && (st.stemsWav || st.stemsMp3);
+        if (! (st.mixWav || st.mixMp3 || stems)) return;
 
-    dialog = std::make_unique<AlertWindow> ("Export", "Render the project (from the start to the last clip, plus a 2 s tail).",
-                                            MessageBoxIconType::NoIcon, this);
-    dialog->addTextEditor ("name", projectFile != File() ? projectFile.getFileNameWithoutExtension() : String ("Mix"), "File name:");
-    dialog->addCustomComponent (&opts->mixWav);
-    dialog->addCustomComponent (&opts->mixMp3);
-    dialog->addCustomComponent (&opts->stemsWav);
-    dialog->addCustomComponent (&opts->stemsMp3);
-    dialog->addCustomComponent (&opts->skipMuted);
-    dialog->addComboBox ("quality", LAMEEncoderAudioFormat (File()).getQualityOptions(), "MP3 quality:");
-    dialog->getComboBoxComponent ("quality")->setSelectedItemIndex (23);
-    dialog->addButton ("Choose folder & export", 1, KeyPress (KeyPress::returnKey));
-    dialog->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
-
-    dialog->enterModalState (true, ModalCallbackFunction::create ([this, opts] (int r)
-    {
-        const auto name = File::createLegalFileName (dialog->getTextEditorContents ("name").trim());
-        const int quality = dialog->getComboBoxComponent ("quality")->getSelectedItemIndex();
-        const bool mixWav = opts->mixWav.getToggleState(), mixMp3 = opts->mixMp3.getToggleState();
-        const bool stemsWav = opts->stemsWav.getToggleState(), stemsMp3 = opts->stemsMp3.getToggleState();
-        const bool skipMuted = opts->skipMuted.getToggleState();
-        MessageManager::callAsync ([this, opts] { dialog.reset(); });
-
-        if (r != 1 || ! (mixWav || mixMp3 || stemsWav || stemsMp3)) return;
-
-        const bool needLame = mixMp3 || stemsMp3;
-        const File lame = findLame();
-        if (needLame && ! lame.existsAsFile())
+        const File lame = self->findLame();
+        if ((st.mixMp3 || (stems && st.stemsMp3)) && ! lame.existsAsFile())
         {
             AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "MP3 export",
                 "MP3 export uses the free 'lame' encoder, which I couldn't find.\n\n"
@@ -732,47 +724,42 @@ void MainComponent::showExportDialog()
             return;
         }
 
-        auto start = projectFile != File() ? projectFile.getParentDirectory()
-                                           : File::getSpecialLocation (File::userMusicDirectory).getChildFile ("Shed");
+        auto start = self->projectFile != File() ? self->projectFile.getParentDirectory()
+                                                 : File::getSpecialLocation (File::userMusicDirectory).getChildFile ("Shed");
         start.createDirectory();
-        chooser = std::make_unique<FileChooser> ("Export to folder", start);
-        chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectDirectories,
-                              [this, name, quality, mixWav, mixMp3, stemsWav, stemsMp3, skipMuted, lame] (const FileChooser& fc)
+        self->chooser = std::make_unique<FileChooser> ("Export to folder", start);
+        self->chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectDirectories,
+                                    [safe, st, stems, lame] (const FileChooser& fc)
         {
             auto folder = fc.getResult();
-            if (! folder.isDirectory()) return;
-            const auto base = name.isEmpty() ? String ("Mix") : name;
+            if (safe == nullptr || ! folder.isDirectory()) return;
+            const auto base = st.name.isEmpty() ? String ("Mix") : st.name;
 
             std::vector<ExportJob::Job> jobs;
-            if (mixWav || mixMp3)
+            if (st.mixWav || st.mixMp3)
             {
                 ExportJob::Job j;
                 j.label = "master mix";
-                if (mixWav) j.targets.push_back ({ folder.getChildFile (base + ".wav"), false });
-                if (mixMp3) j.targets.push_back ({ folder.getChildFile (base + ".mp3"), true });
+                if (st.mixWav) j.targets.push_back ({ folder.getChildFile (base + ".wav"), false, false });
+                if (st.mixMp3) j.targets.push_back ({ folder.getChildFile (base + ".mp3"), true, false });
                 jobs.push_back (j);
             }
-            if (stemsWav || stemsMp3)
-            {
-                auto& tracks = engine.getTracks();
-                for (int i = 0; i < tracks.size(); ++i)
+            if (stems)
+                for (auto& sx : st.stems)
                 {
-                    auto& t = *tracks[i];
-                    if (t.audioClips.isEmpty() && t.midiClips.isEmpty()) continue;
-                    if (skipMuted && t.mute) continue;
-                    const auto stem = base + " - " + String (i + 1).paddedLeft ('0', 2) + " " + File::createLegalFileName (t.name);
+                    if (! sx.include) continue;
+                    const auto file = base + " - " + File::createLegalFileName (sx.label);
                     ExportJob::Job j;
-                    j.track = i;
-                    j.label = t.name;
-                    if (stemsWav) j.targets.push_back ({ folder.getChildFile (stem + ".wav"), false });
-                    if (stemsMp3) j.targets.push_back ({ folder.getChildFile (stem + ".mp3"), true });
+                    j.what = sx.source;
+                    j.label = sx.label;
+                    if (st.stemsWav) j.targets.push_back ({ folder.getChildFile (file + ".wav"), false, sx.mono });
+                    if (st.stemsMp3) j.targets.push_back ({ folder.getChildFile (file + ".mp3"), true, sx.mono });
                     jobs.push_back (j);
                 }
-            }
             if (jobs.empty()) return;
-            (new ExportJob (engine, std::move (jobs), quality, lame, folder))->launchThread();
+            (new ExportJob (safe->engine, std::move (jobs), st.mp3Quality, lame, folder))->launchThread();
         });
-    }), false);
+    });
 }
 
 void MainComponent::showAudioSettings()
@@ -793,7 +780,7 @@ void MainComponent::showPluginManager()
 {
     auto deadMansPedal = appProps.getUserSettings()->getFile().getSiblingFile ("RecentlyCrashedPluginsList");
     auto* list = new PluginListComponent (engine.getFormatManager(), engine.getKnownPlugins(), deadMansPedal,
-                                          appProps.getUserSettings(), false); // scan on the message thread: Kontakt & co. init UI frameworks on load
+                                          appProps.getUserSettings(), true); // background thread; the loading happens in the worker process
     list->setSize (720, 520);
     DialogWindow::LaunchOptions o;
     o.content.setOwned (list);
@@ -828,6 +815,72 @@ void MainComponent::importMidiFile()
                           });
 }
 
+void MainComponent::showMixer()
+{
+    if (mixer == nullptr)
+    {
+        MixerHooks h;
+        h.openPlugin = [this] (AudioPluginInstance* p, const String& owner) { openPluginEditor (p, owner); };
+        h.closePlugin = [this] (AudioPluginInstance* p) { closePluginWindowFor (p); };
+        h.toggleMultiOut = [this] (Track& t) { toggleMultiOut (t); };
+        h.removeBus = [this] (int i) { removeBus (i); };
+        mixer = std::make_unique<MixerWindow> (engine, std::move (h));
+    }
+    mixer->setVisible (true);
+    mixer->toFront (true);
+}
+
+void MainComponent::toggleMultiOut (Track& t)
+{
+    if (engine.indexOf (&t) < 0) return;
+    if (! t.subOuts.isEmpty())
+    {
+        for (auto* so : t.subOuts) for (auto& s : so->fx) closePluginWindowFor (s.instance.get());
+        engine.disableMultiOut (t);
+        return;
+    }
+    String err;
+    if (! engine.enableMultiOut (t, err))
+    {
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Multiple outputs", err);
+        return;
+    }
+    showMixer();   // the new channels are in the mixer, under the track
+}
+
+void MainComponent::removeBus (int index)
+{
+    auto& buses = engine.getBuses();
+    if (! isPositiveAndBelow (index, buses.size())) return;
+    for (auto& s : buses[index]->fx) closePluginWindowFor (s.instance.get());
+    engine.removeBus (index);
+}
+
+// N / Insert: a MIDI clip exactly the length of the time selection (or 4 bars at the playhead) on the selected track
+void MainComponent::insertMidiClip()
+{
+    auto& tracks = engine.getTracks();
+    Track* t = isPositiveAndBelow (arrange.getSelectedTrack(), tracks.size()) ? tracks[arrange.getSelectedTrack()] : nullptr;
+    if (t == nullptr || t->type != TrackType::Midi)
+    {
+        AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Insert MIDI clip",
+                                          "Select a MIDI track first (click its header), then press N.");
+        return;
+    }
+    double start, length;
+    if (arrange.hasTimeSelection()) { start = arrange.selStart; length = arrange.selEnd - arrange.selStart; }
+    else
+    {
+        start = std::floor (engine.secondsToBeats (engine.getPlayPosition() / engine.getSampleRate()) / 4.0) * 4.0;
+        length = 16.0;
+    }
+    Engine::ScopedEdit undo (engine, "Insert MIDI clip");
+    auto* c = engine.addMidiClip (*t, start, length);
+    arrange.clearClipSelection();
+    arrange.selection = { t, nullptr, c };
+    arrange.repaint();
+}
+
 void MainComponent::showShortcuts()
 {
     AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "Shortcuts",
@@ -852,6 +905,8 @@ void MainComponent::showShortcuts()
         "Ctrl+T / Ctrl+M - add audio / MIDI track\n"
         "Ctrl+S save, Ctrl+O open, Ctrl+E export, Ctrl+I import\n"
         "Ctrl+Z undo, Ctrl+Shift+Z (or Ctrl+Y) redo\n"
+        "N (or Insert) - new MIDI clip the length of the time selection (or 4 bars) on the selected MIDI track\n"
+        "X - mixer (buses, sends, master FX, multi-out instruments)\n"
         "Drop .mid files on the lanes to import them\n\n"
         "Piano roll:\n"
         "Click empty space - add a note (drag to set its length)\n"
@@ -891,12 +946,16 @@ void MainComponent::closePianoRollFor (MidiClip* c)
 void MainComponent::openPluginWindow (Track& t, int slot)
 {
     if (! isPositiveAndBelow (slot, (int) t.plugins.size()) || t.plugins[(size_t) slot].instance == nullptr) return;
-    auto* inst = t.plugins[(size_t) slot].instance.get();
+    openPluginEditor (t.plugins[(size_t) slot].instance.get(), t.name);
+}
 
+void MainComponent::openPluginEditor (AudioPluginInstance* inst, const String& owner)
+{
+    if (inst == nullptr) return;
     for (auto* w : pluginWindows)
         if (&w->plugin == inst) { w->toFront (true); return; }
 
-    pluginWindows.add (new PluginWindow (*inst, t.name, [safe = SafePointer<MainComponent> (this)] (PluginWindow* w)
+    pluginWindows.add (new PluginWindow (*inst, owner, [safe = SafePointer<MainComponent> (this)] (PluginWindow* w)
     {
         MessageManager::callAsync ([safe, w]
         {
@@ -915,6 +974,7 @@ void MainComponent::closePluginWindowFor (AudioPluginInstance* inst)
 void MainComponent::removePlugin (Track& t, int slot)
 {
     if (! isPositiveAndBelow (slot, (int) t.plugins.size())) return;
+    if (slot == 0 && ! t.subOuts.isEmpty()) toggleMultiOut (t);   // its outputs go with the instrument
     closePluginWindowFor (t.plugins[(size_t) slot].instance.get());
     auto doomed = engine.takePlugin (t, slot);
     doomed.reset();
@@ -927,12 +987,15 @@ void MainComponent::deleteTrack (int index)
     auto& t = *tracks[index];
     for (auto* c : t.midiClips) closePianoRollFor (c);
     for (auto& s : t.plugins) closePluginWindowFor (s.instance.get());
+    for (auto* so : t.subOuts) for (auto& s : so->fx) closePluginWindowFor (s.instance.get());
     arrange.selection = {};
     engine.removeTrack (index);
+    if (mixer != nullptr) mixer->refreshNow();
 }
 
 void MainComponent::closeAllWindows()
 {
+    mixer.reset();   // a new project gets a fresh mixer
     RegionsEditor::closeWindow();
     pianoRolls.clear();
     pluginWindows.clear();

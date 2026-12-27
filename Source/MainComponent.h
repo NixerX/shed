@@ -3,6 +3,7 @@
 #include "Reaper.h"
 #include "ArrangeView.h"
 #include "PianoRoll.h"
+#include "Mixer.h"
 
 class PluginWindow;
 
@@ -38,6 +39,11 @@ private:
     void importAudio();
     void importMidiFile();
     void doUndo (bool redo);
+    void showMixer();
+    void toggleMultiOut (Track&);
+    void removeBus (int index);
+    void openPluginEditor (juce::AudioPluginInstance*, const juce::String& owner);
+    void insertMidiClip();
     void showExportDialog();
     void showAudioSettings();
     void showPluginManager();
@@ -68,7 +74,8 @@ private:
     juce::MenuBarComponent menuBar;
     ArrangeView arrange;
 
-    juce::TextButton rewindB { "|<" }, playB { "Play" }, stopB { "Stop" }, recB { "Rec" }, clickB { "Click" }, snapB { "Snap" };
+    juce::TextButton rewindB { "|<" }, playB { "Play" }, stopB { "Stop" }, recB { "Rec" }, clickB { "Click" }, snapB { "Snap" }, mixerB { "Mixer" };
+    std::unique_ptr<MixerWindow> mixer;
     juce::ComboBox gridBox;
     juce::Label timeLabel, bpmLabel, masterLabel, cpuLabel;
     juce::Slider bpmSlider, masterSlider;

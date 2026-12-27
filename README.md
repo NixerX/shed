@@ -46,7 +46,7 @@ For MP3, drop `lame.exe` next to `Shed.exe` (or point to it under Options).
    it (overdub); turn that off under **Options → MIDI recording: overdub** to get a new clip per take.
 6. **MIDI editing**: double-click an empty MIDI lane to make a 4-bar clip, double-click a clip to open the piano roll.
    - Click empty space to add a note (drag to set its length). Ctrl+drag or right-drag draws a selection box
-     (add Shift to extend it); Ctrl+click adds/removes single notes; Ctrl+A selects all, Esc selects none.
+     (add Shift to extend it); Ctrl+click (Cmd+click on a Mac) adds/removes single notes; Ctrl+A selects all, Esc selects none.
    - Dragging any selected note moves the whole selection; dragging a right edge resizes it; Alt+drag changes velocity.
      Shift while dragging ignores the grid.
    - Up/Down transpose (Shift = octave), Left/Right nudge by the grid (Shift = a bar), Del deletes.
@@ -67,9 +67,26 @@ For MP3, drop `lame.exe` next to `Shed.exe` (or point to it under Options).
 8. **MIDI files**: drop `.mid` files on the lanes (the first part lands on the MIDI track you drop it on, the rest get
    new tracks; an empty project takes the file's tempo) or use **File → Import MIDI file**. Export a clip from its
    right-click menu or the piano roll's Edit menu, or a whole track from the track header's right-click menu.
-9. **Arranging**: drag clips (also between tracks of the same type), drag the right edge to trim, S splits at the playhead,
+9. **Mixer** (X, or the Mixer button): a strip per track with volume, pan, mute/solo, plugins, sends and an output
+   (master or a bus), plus bus strips and a master strip.
+   - **Buses**: **+ Bus** (or Track → Add bus). Point a channel's output at a bus (drum bus), or add a **send** to one
+     (shared reverb); right-click a send for pre-fader or remove. Buses have their own plugins, volume and mute and play
+     into the master.
+   - **Master FX**: plugins on the master strip process the whole mix (a limiter or glue compressor before export).
+   - **Multi-out instruments** (Superior Drummer, Kontakt...): right-click the MIDI track header (or use the strip's FX
+     menu) → *Multiple outputs*. Shed turns on every output the plugin offers and gives each one its own channel, named
+     by the plugin and folded under the track in the mixer (click "8 outs" to open/close the folder). Route kit pieces
+     to separate outputs inside the instrument first (in SD3: the mixer's output routing / a multi-channel preset).
+     Each output channel gets its own plugins, sends and output.
+   - The arrange view stays clean: still one MIDI track per instrument.
+10. **Arranging**: drag clips (also between tracks of the same type), drag the right edge to trim, S splits at the playhead,
    Del deletes, drop audio files onto lanes to import. Ctrl+wheel zooms, Shift+wheel scrolls. Shift while dragging = no snap.
-10. **File → Export** (Ctrl+E): master mix as WAV and/or MP3, plus stems (one file per track, post-FX/post-fader, pan applied).
+   **N** (or Insert) puts a MIDI clip exactly the length of the time selection on the selected MIDI track
+   (4 bars at the playhead with no selection).
+11. **File → Export** (Ctrl+E): master mix as WAV and/or MP3, and stems. The stem list has every track, every
+   output of a multi-out instrument and every bus, each with a **mono / stereo** choice. Shed pre-picks mono for mono
+   outputs and for names like kick, snare, bass or vocal (*Auto*), or set them all at once. A stem is that channel's
+   own output after its plugins, volume and pan (no sends, no master FX); a bus stem is everything that reaches the bus.
    Rendering is offline (faster than realtime, plugins put in non-realtime mode) from 0 to the last clip + 2 s tail.
    MP3 uses the `lame` binary; 320 kbps CBR by default.
 
@@ -83,6 +100,9 @@ Projects save as `.shed` (XML) with plugin state embedded. Audio is referenced b
 | `ArrangeView.*` | Track headers, ruler, clip lanes, drag/drop |
 | `PianoRoll.*` | MIDI editor window: note grid, selection tools, controller lane |
 | `MidiIO.*` | Standard MIDI file import / export |
+| `Mixer.*` | Mixer window: track / sub-output / bus / master strips |
+| `ExportDialog.*` | Export window: mix + per-channel stems, mono/stereo |
+| `PluginScanner.*` | Out-of-process plugin scanning (worker mode of the Shed executable) |
 | `MainComponent.*` | Transport bar, menus, dialogs, export job, editor windows |
 
 Threading model is deliberately dumb: one `CriticalSection`. The audio thread *try*-locks it and outputs silence for that
@@ -90,10 +110,14 @@ block if the GUI is mid-edit, so it never blocks.
 
 ## Known limits (aka the to-do list)
 - No VST2 (Steinberg pulled the SDK) — VST3, LV2 (Linux), AU (macOS) only.
-- No automation, sends/buses, master FX or plugin delay compensation. Undo covers clips and notes, not mixer,
-  plugin or song/marker changes.
+- No automation, sidechain routing or plugin delay compensation. Buses play into the master only (no bus-to-bus).
+  Undo covers clips and notes, not mixer, plugin or song/marker changes.
+- Every MIDI track plays on channel 1, so a multi-timbral Kontakt (different instruments on different channels)
+  only plays the channel 1 instrument.
 - The main timeline plays at one tempo; tempo changes live in songs (Songs menu) for Shed Live export.
-- Plugins are scanned in-process; a crashing plugin will take Shed with it (the scanner blacklists it next time).
+- Plugins are scanned in a separate worker process (a copy of Shed), so a plugin that crashes during the scan only
+  takes the worker down; it's marked as failed and the scan carries on. Loading a plugin into a project still happens
+  inside Shed.
 - Audio clips are loaded fully into RAM.
 
 ## Prebuilt binaries (GitHub Actions)

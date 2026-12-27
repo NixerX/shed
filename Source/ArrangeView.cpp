@@ -101,6 +101,11 @@ public:
 
     void updateMeter()
     {
+        // follow changes made in the mixer
+        if (! vol.isMouseButtonDown() && std::abs (vol.getValue() - t.volumeDb) > 0.05) vol.setValue (t.volumeDb, dontSendNotification);
+        if (! pan.isMouseButtonDown() && std::abs (pan.getValue() - t.pan) > 0.005) pan.setValue (t.pan, dontSendNotification);
+        if (muteB.getToggleState() != t.mute) muteB.setToggleState (t.mute, dontSendNotification);
+        if (soloB.getToggleState() != t.solo) soloB.setToggleState (t.solo, dontSendNotification);
         const float l = t.peakL.exchange (0.0f), r = t.peakR.exchange (0.0f);
         meterL = jmax (l, meterL * 0.85f);
         meterR = jmax (r, meterR * 0.85f);
@@ -160,6 +165,8 @@ public:
             m.addItem (1, "Rename");
             m.addItem (3, t.type == TrackType::Audio ? "Shed Live output..." : "Shed Live MIDI channel and device...");
             if (t.type == TrackType::Midi) m.addItem (4, "Export track as MIDI file...", ! t.midiClips.isEmpty());
+            if (t.type == TrackType::Midi)
+                m.addItem (5, "Multiple outputs (one mixer channel per instrument output)", ! t.plugins.empty(), ! t.subOuts.isEmpty());
             m.addSeparator();
             m.addItem (2, "Delete track");
             m.showMenuAsync (PopupMenu::Options(), [safe = SafePointer<TrackHeader> (this)] (int r)
@@ -168,6 +175,7 @@ public:
                 if (r == 1) safe->name.showEditor();
                 if (r == 2 && safe->view.onDeleteTrack) safe->view.onDeleteTrack (safe->engine.indexOf (&safe->t));
                 if (r == 3) safe->askLiveSetting();
+                if (r == 5 && safe->view.onToggleMultiOut) safe->view.onToggleMultiOut (safe->t);
                 if (r == 4)
                 {
                     std::vector<const MidiClip*> clips (safe->t.midiClips.begin(), safe->t.midiClips.end());

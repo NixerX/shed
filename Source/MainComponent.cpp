@@ -905,6 +905,8 @@ void MainComponent::showShortcuts()
         "Ctrl+T / Ctrl+M - add audio / MIDI track\n"
         "Ctrl+S save, Ctrl+O open, Ctrl+E export, Ctrl+I import\n"
         "Ctrl+Z undo, Ctrl+Shift+Z (or Ctrl+Y) redo\n"
+        "N (or Insert) - new MIDI clip the length of the time selection (or 4 bars) on the selected MIDI track\n"
+        "X - mixer (buses, sends, master FX, multi-out instruments)\n"
         "Drop .mid files on the lanes to import them\n\n"
         "Piano roll:\n"
         "Click empty space - add a note (drag to set its length)\n"

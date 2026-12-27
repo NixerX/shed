@@ -486,20 +486,61 @@ bool Engine::enableMultiOut (Track& t, String& error)
     }
 
     std::vector<std::unique_ptr<SubOut>> made;
+    String busReport;
     {
         const ScopedLock sl (lock);
         inst->releaseResources();
 
-        // turn on every output bus the plugin offers (main stays stereo)
-        auto layout = inst->getBusesLayout();
-        for (int b = 1; b < layout.outputBuses.size(); ++b)
-            if (auto* bus = inst->getBus (false, b))
-            {
-                auto def = bus->getDefaultLayout();
-                layout.outputBuses.getReference (b) = def.isDisabled() ? AudioChannelSet::stereo() : def;
-            }
-        if (! inst->setBusesLayout (layout))
+        // Turn on every output the plugin offers (main stays stereo). Plugins differ in what they accept, so try
+        // a few ways and stop at the first that gets extra channels going.
+        auto extraChannels = [inst]
+        {
+            int n = 0;
+            for (int b = 0; b < inst->getBusCount (false); ++b)
+                if (auto* bus = inst->getBus (false, b))
+                    if (bus->isEnabled()) n += bus->getNumberOfChannels();
+            return n - 2;
+        };
+        auto wanted = [] (AudioProcessor::Bus* bus)
+        {
+            auto d = bus->getDefaultLayout();
+            return d.isDisabled() ? AudioChannelSet::stereo() : d;
+        };
+
+        // Audio Units with a variable output count (Kontakt's AU) start with one output: add more first
+        if (inst->canAddBus (false))
+            while (inst->getBusCount (false) < 16 && inst->addBus (false)) {}
+
+        // 1. every output at once, inputs left as they are
+        {
+            auto layout = inst->getBusesLayout();
+            for (int b = 1; b < layout.outputBuses.size(); ++b)
+                if (auto* bus = inst->getBus (false, b)) layout.outputBuses.getReference (b) = wanted (bus);
+            inst->setBusesLayout (layout);
+        }
+        // 2. the same with the inputs switched off (an instrument doesn't need them; some won't change outputs otherwise)
+        if (extraChannels() <= 0)
+        {
+            auto layout = inst->getBusesLayout();
+            for (auto& in : layout.inputBuses) in = AudioChannelSet::disabled();
+            for (int b = 1; b < layout.outputBuses.size(); ++b)
+                if (auto* bus = inst->getBus (false, b)) layout.outputBuses.getReference (b) = wanted (bus);
+            inst->setBusesLayout (layout);
+        }
+        // 3. one output at a time (VST3 plugins that only accept small changes)
+        if (extraChannels() <= 0)
+            for (int b = 1; b < inst->getBusCount (false); ++b)
+                if (auto* bus = inst->getBus (false, b))
+                    if (! bus->isEnabled() && ! bus->enable (true))
+                        bus->setCurrentLayout (AudioChannelSet::stereo());
+        // 4. JUCE's own "everything on"
+        if (extraChannels() <= 0)
             inst->enableAllBuses();
+
+        busReport = String (inst->getPluginDescription().pluginFormatName) + ", " + String (inst->getBusCount (false)) + " output bus(es):";
+        for (int b = 0; b < inst->getBusCount (false); ++b)
+            if (auto* bus = inst->getBus (false, b))
+                busReport << " [" << bus->getName() << " " << (bus->isEnabled() ? bus->getCurrentLayout().getDescription() : String ("off")) << "]";
         inst->prepareToPlay (sampleRate, blockSize);
 
         auto addPairs = [&] (const String& base, int first, int count, bool numbered)
@@ -536,8 +577,10 @@ bool Engine::enableMultiOut (Track& t, String& error)
 
     if (made.empty())
     {
-        error = inst->getName() + " didn't offer any extra outputs. Some instruments only show them once you route "
-                "kit pieces / instruments to separate outputs inside the plugin.";
+        error = inst->getName() + " didn't turn on any extra outputs.\n\n"
+                "Some instruments only offer them once you route kit pieces / instruments to separate outputs inside "
+                "the plugin (Kontakt: its Outputs panel; SD3: Mixer > apply multi-channel outputs). If the plugin comes "
+                "in a multi-out version, load that one instead.\n\nWhat the plugin reported: " + busReport;
         prepareTrack (t);
         return false;
     }

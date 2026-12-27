@@ -18,4 +18,5 @@ public:
     MixerWindow (Engine&, MixerHooks);
     ~MixerWindow() override;
     void closeButtonPressed() override { setVisible (false); }
+    void refreshNow();   // rebuild now if tracks / buses changed (call right after deleting a track)
 };

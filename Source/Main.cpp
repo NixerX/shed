@@ -1,6 +1,7 @@
 #include "MainComponent.h"
 #include "Theme.h"
 #include "FlatLook.h"
+#include "PluginScanner.h"
 
 using namespace juce;
 
@@ -19,6 +20,10 @@ public:
 
     void initialise (const String& commandLine) override
     {
+        // launched by Shed as a plugin-scanning worker: no window, just scan what it's asked to
+        if (pluginscan::startWorkerIfRequested (commandLine))
+            return;
+
         LookAndFeel::setDefaultLookAndFeel (&lnf);
 
         PropertiesFile::Options o;
@@ -38,6 +43,7 @@ public:
 
     void shutdown() override
     {
+        pluginscan::shutdownWorker();
         window.reset();
         props.closeFiles();
         LookAndFeel::setDefaultLookAndFeel (nullptr);

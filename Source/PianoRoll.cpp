@@ -1105,9 +1105,15 @@ public:
         info.setColour (Label::textColourId, shedtheme::text());
         addAndMakeVisible (info);
 
+       #if JUCE_MAC
+        help.setText ("Click: add  |  Drag: move/resize  |  Right-drag: box select  |  Cmd-click: toggle  |  "
+                      "Opt-drag: velocity  |  Right-click: delete / menu  |  Cmd+C/X/V/D, Q, Cmd+Z",
+                      dontSendNotification);
+       #else
         help.setText ("Click: add  |  Drag: move/resize  |  Ctrl-drag or right-drag: box select  |  Ctrl-click: toggle  |  "
                       "Alt-drag: velocity  |  Right-click: delete / menu  |  Ctrl+C/X/V/D, Q, Ctrl+Z",
                       dontSendNotification);
+       #endif
         help.setFont (FontOptions (11.0f));
         help.setColour (Label::textColourId, shedtheme::dim());
         help.setMinimumHorizontalScale (0.6f);

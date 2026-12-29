@@ -1262,6 +1262,11 @@ public:
     {
         view.mouseWheelMove (e.getEventRelativeTo (&view), w);
     }
+    // trackpad pinch zooms
+    void mouseMagnify (const MouseEvent& e, float scale) override
+    {
+        view.zoomBy (scale, e.getEventRelativeTo (&view).x - ArrangeView::headerWidth);
+    }
 
     ArrangeView& view;
     Engine& engine;

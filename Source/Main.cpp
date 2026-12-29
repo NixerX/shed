@@ -63,6 +63,7 @@ public:
         {
             setUsingNativeTitleBar (true);
             content = new MainComponent (props);
+            addKeyListener (content);   // shortcuts work even when nothing inside has keyboard focus
             content->onTitleChange = [this] (const String& t) { setName (t); };
             setContentOwned (content, true);
            #if JUCE_MAC
@@ -78,6 +79,7 @@ public:
 
         ~MainWindow() override
         {
+            removeKeyListener (content);
            #if JUCE_MAC
             MenuBarModel::setMacMainMenu (nullptr);
            #endif

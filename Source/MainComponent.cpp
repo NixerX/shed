@@ -363,22 +363,35 @@ bool MainComponent::keyPressed (const KeyPress& k)
     auto ch = CharacterFunctions::toLowerCase (k.getTextCharacter());
     if (ch < 32 && code >= 'A' && code <= 'Z') ch = (juce_wchar) (code - 'A' + 'a');
 
+    // Reaper's default key bindings (Ctrl = Cmd on a Mac)
     if (mods.isCommandDown())
     {
-        if (code == 'S' || ch == 's') { saveProject (mods.isShiftDown()); return true; }
-        if (code == 'O' || ch == 'o') { openProject(); return true; }
-        if (code == 'N' || ch == 'n') { newProject(); return true; }
-        if (code == 'T' || ch == 't') { engine.addTrack (TrackType::Audio); return true; }
-        if (code == 'M' || ch == 'm') { engine.addTrack (TrackType::Midi); return true; }
-        if (code == 'E' || ch == 'e') { showExportDialog(); return true; }
-        if (code == 'I' || ch == 'i') { importAudio(); return true; }
-        if (code == 'Z' || ch == 'z') { doUndo (mods.isShiftDown()); return true; }
-        if (code == 'Y' || ch == 'y') { doUndo (true); return true; }
+        const bool shift = mods.isShiftDown(), alt = mods.isAltDown();
+        if (code == 'R' && alt) { showExportDialog(); return true; }        // Ctrl+Alt+R: render
+        if (code == 'R') { engine.toggleRecord(); return true; }            // Ctrl+R: record
+        if (code == 'S') { saveProject (shift || alt); return true; }       // Ctrl+S / Ctrl+Alt+S (save as)
+        if (code == 'O') { openProject(); return true; }
+        if (code == 'N') { newProject(); return true; }
+        if (code == 'T' && shift) { engine.addTrack (TrackType::Midi); return true; }
+        if (code == 'T') { engine.addTrack (TrackType::Audio); return true; }  // Ctrl+T: new track
+        if (code == 'M') { showMixer(); return true; }                      // Ctrl+M: mixer
+        if (code == 'P') { showAudioSettings(); return true; }              // Ctrl+P: preferences
+        if (code == 'E') { showExportDialog(); return true; }
+        if (code == 'I') { importAudio(); return true; }
+        if (code == 'Z') { doUndo (shift); return true; }
+        if (code == 'Y') { doUndo (true); return true; }
         return false;
     }
 
-    if (code == KeyPress::spaceKey)  { if (engine.isPlaying()) engine.stop(); else engine.play(); return true; }
-    if (code == KeyPress::homeKey)   { engine.setPosition (0); return true; }
+    if (code == KeyPress::spaceKey) { togglePlayStop(); return true; }     // Space: play/stop (back to where play started)
+    if (code == KeyPress::returnKey && ! engine.isPlaying()) { engine.play(); return true; }
+    if (code == KeyPress::homeKey || ch == 'w') { engine.setPosition (0); arrange.repaint(); return true; }   // Home / W: start
+    if (code == KeyPress::endKey)
+    {
+        engine.setPosition ((int64) (engine.getProjectEndSeconds() * engine.getSampleRate()));
+        arrange.repaint();
+        return true;
+    }
     if (code == KeyPress::deleteKey || code == KeyPress::backspaceKey) { arrange.deleteSelectedClip(); return true; }
     if (mods.isShiftDown() && code == 'R') { arrange.regionFromSelection(); return true; }
     if (code == KeyPress::escapeKey) { arrange.clearTimeSelection(); arrange.clearClipSelection(); arrange.repaint(); return true; }
@@ -389,7 +402,7 @@ bool MainComponent::keyPressed (const KeyPress& k)
     if (ch == 'x') { showMixer(); return true; }
     if (ch == 'n' || code == KeyPress::insertKey) { insertMidiClip(); return true; }
     if (ch == '=' || ch == '+') { arrange.zoomBy (1.3); return true; }
-    if (ch == '-') { arrange.zoomBy (1.0 / 1.3); return true; }
+    if (ch == '-' || ch == '_') { arrange.zoomBy (1.0 / 1.3); return true; }
     return false;
 }
 
@@ -431,10 +444,10 @@ PopupMenu MainComponent::getMenuForIndex (int index, const String&)
     else if (index == 2)
     {
         m.addItem (idAddAudio, "Add audio track\tCtrl+T");
-        m.addItem (idAddMidi, "Add MIDI track\tCtrl+M");
+        m.addItem (idAddMidi, "Add MIDI track\tCtrl+Shift+T");
         m.addItem (idAddBus, "Add bus");
         m.addSeparator();
-        m.addItem (idMixer, "Mixer\tX");
+        m.addItem (idMixer, "Mixer\tCtrl+M / X");
         m.addSeparator();
         m.addItem (idDeleteTrack, "Delete selected track", arrange.getSelectedTrack() >= 0);
     }
@@ -815,6 +828,29 @@ void MainComponent::importMidiFile()
                           });
 }
 
+// Space like Reaper: play from the cursor; stop goes back to where playback started
+void MainComponent::togglePlayStop()
+{
+    if (engine.isRecording()) { engine.toggleRecord(); return; }
+    if (engine.isPlaying())
+    {
+        engine.stop();
+        engine.setPosition (playStartPos);
+    }
+    else
+    {
+        playStartPos = engine.getPlayPosition();
+        engine.play();
+    }
+    arrange.repaint();
+}
+
+// keys pressed in the mixer, plugin windows or anywhere else in Shed land here
+bool MainComponent::keyPressed (const KeyPress& k, Component*)
+{
+    return keyPressed (k);
+}
+
 void MainComponent::showMixer()
 {
     if (mixer == nullptr)
@@ -825,6 +861,7 @@ void MainComponent::showMixer()
         h.toggleMultiOut = [this] (Track& t) { toggleMultiOut (t); };
         h.removeBus = [this] (int i) { removeBus (i); };
         mixer = std::make_unique<MixerWindow> (engine, std::move (h));
+        mixer->addKeyListener (this);
     }
     mixer->setVisible (true);
     mixer->toFront (true);
@@ -902,7 +939,7 @@ void MainComponent::showShortcuts()
         "Double-click a MIDI clip - piano roll (PC / CC lanes at the bottom)\n"
         "Drag a clip's right edge - trim / extend\n"
         "Right-click the timeline - grid, snap, songs, markers\n\n"
-        "Ctrl+T / Ctrl+M - add audio / MIDI track\n"
+        "Ctrl+T / Ctrl+Shift+T - add audio / MIDI track\n"
         "Ctrl+S save, Ctrl+O open, Ctrl+E export, Ctrl+I import\n"
         "Ctrl+Z undo, Ctrl+Shift+Z (or Ctrl+Y) redo\n"
         "N (or Insert) - new MIDI clip the length of the time selection (or 4 bars) on the selected MIDI track\n"
@@ -962,6 +999,7 @@ void MainComponent::openPluginEditor (AudioPluginInstance* inst, const String& o
             if (safe != nullptr) safe->pluginWindows.removeObject (w);
         });
     }));
+    pluginWindows.getLast()->addKeyListener (this);
 }
 
 void MainComponent::closePluginWindowFor (AudioPluginInstance* inst)

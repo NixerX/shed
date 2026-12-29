@@ -8,6 +8,7 @@
 class PluginWindow;
 
 class MainComponent : public juce::Component,
+                      public juce::KeyListener,
                       public juce::MenuBarModel,
                       private juce::Timer,
                       private juce::ChangeListener
@@ -19,6 +20,8 @@ public:
     void resized() override;
     void paint (juce::Graphics&) override;
     bool keyPressed (const juce::KeyPress&) override;
+    bool keyPressed (const juce::KeyPress&, juce::Component*) override;   // keys from other Shed windows
+    void togglePlayStop();
 
     // MenuBarModel
     juce::StringArray getMenuBarNames() override;
@@ -76,6 +79,7 @@ private:
 
     juce::TextButton rewindB { "|<" }, playB { "Play" }, stopB { "Stop" }, recB { "Rec" }, clickB { "Click" }, snapB { "Snap" }, mixerB { "Mixer" };
     std::unique_ptr<MixerWindow> mixer;
+    juce::int64 playStartPos = 0;
     juce::ComboBox gridBox;
     juce::Label timeLabel, bpmLabel, masterLabel, cpuLabel;
     juce::Slider bpmSlider, masterSlider;
